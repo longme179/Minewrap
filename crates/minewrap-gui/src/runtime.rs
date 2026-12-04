@@ -6,6 +6,7 @@
 //! thread; the Slint event loop owns the UI thread. Messages cross via a
 //! `std::sync::mpsc` channel drained by a Slint timer.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use futures_util::StreamExt;
 use minewrap_remote::types::{
     BackupListResponse, BackupManifestDto, BackupProgressDto, BackupRecordDto,
     DiscordTestResponse, HealthResponse, JavaRuntimeDto, LogLineDto, MinewrapError, ModDto,
-    NodeState, PruneReportDto, RestoreBackupRequest, TriggerBackupRequest, LOCAL_NODE_ID,
+    NodeState, PruneReportDto, RestoreBackupRequest, TriggerBackupRequest, VerifyBackupResponse,
+    LOCAL_NODE_ID,
 };
 use crate::nodes::{NodeInstances, NodeService};
 use serde_json::Value;
@@ -92,6 +94,7 @@ pub enum Cmd {
         node: String,
         instance: String,
         backup_id: String,
+        scope: String,
         skip_safety_snapshot: bool,
         restart_after: bool,
     },
@@ -101,8 +104,17 @@ pub enum Cmd {
         instance: String,
         dry_run: bool,
     },
-    /// Build authenticated download URL for `{node}/{instance}/{backup_id}`.
-    GetBackupDownloadUrl(String, String, String),
+    /// `POST …/backups/{backup_id}/verify`
+    VerifyBackup(String, String, String),
+    /// `GET …/backups/{backup_id}/download` → saved to Downloads directory.
+    DownloadBackup {
+        node: String,
+        instance: String,
+        backup_id: String,
+        archive_filename: String,
+    },
+    /// Gracefully stop local `minewrapd` (`SIGTERM`), respawn, and refresh token.
+    RestartLocalDaemon,
 }
 
 /// Messages sent from the runtime to the UI thread.
@@ -111,7 +123,10 @@ pub enum UiMsg {
     Instances(Vec<NodeInstances>),
     /// One node's connection state changed.
     NodeState(String, NodeState),
-    Health(Result<HealthResponse, String>),
+    /// Per-node `/health` result (`daemon_version` + `capabilities`).
+    NodeHealth(String, Result<HealthResponse, String>),
+    /// Result of `Cmd::RestartLocalDaemon`.
+    LocalDaemonRestarted(Result<(), String>),
     WsState(bool),
     Lines {
         node_id: String,
@@ -147,21 +162,61 @@ pub enum UiMsg {
     NodeAdded(Result<String, String>),
     WorkDirScan(Result<Value, String>),
     /// Result of `GET …/backups`.
-    BackupsFetched(Result<BackupListResponse, String>),
+    BackupsFetched {
+        node_id: String,
+        instance_id: String,
+        result: Result<BackupListResponse, String>,
+    },
     /// Result of `POST …/backups`.
-    BackupTriggered(Result<BackupProgressDto, String>),
+    BackupTriggered {
+        node_id: String,
+        instance_id: String,
+        result: Result<BackupProgressDto, String>,
+    },
     /// Result of `GET …/backups/{backup_id}`.
-    BackupManifestFetched(Result<BackupManifestDto, String>),
+    BackupManifestFetched {
+        node_id: String,
+        instance_id: String,
+        result: Result<BackupManifestDto, String>,
+    },
     /// Result of `PATCH …/backups/{backup_id}`.
-    BackupPinned(Result<BackupRecordDto, String>),
+    BackupPinned {
+        node_id: String,
+        instance_id: String,
+        result: Result<BackupRecordDto, String>,
+    },
     /// Result of `DELETE …/backups/{backup_id}`.
-    BackupDeleted(Result<String, String>),
+    BackupDeleted {
+        node_id: String,
+        instance_id: String,
+        result: Result<String, String>,
+    },
     /// Result of `POST …/backups/{backup_id}/restore`.
-    BackupRestoreStarted(Result<BackupProgressDto, String>),
+    BackupRestoreStarted {
+        node_id: String,
+        instance_id: String,
+        result: Result<BackupProgressDto, String>,
+    },
     /// Result of `POST …/backups/prune`.
-    BackupsPruned(Result<PruneReportDto, String>),
-    /// Download URL for a backup archive.
-    BackupDownloadUrl(Result<String, String>),
+    BackupsPruned {
+        node_id: String,
+        instance_id: String,
+        result: Result<PruneReportDto, String>,
+    },
+    /// Result of `POST …/backups/{backup_id}/verify`.
+    BackupVerified {
+        node_id: String,
+        instance_id: String,
+        backup_id: String,
+        result: Result<VerifyBackupResponse, String>,
+    },
+    /// Result of `GET …/backups/{backup_id}/download` streamed to disk.
+    BackupDownloaded {
+        node_id: String,
+        instance_id: String,
+        backup_id: String,
+        result: Result<(PathBuf, u64), String>,
+    },
     /// Live `backup_progress` event from `/events` WS.
     BackupProgress {
         node_id: String,
@@ -228,13 +283,11 @@ async fn poll_once(
             Err(e) => minewrap_remote::RemoteClient::state_from_error(e),
         };
         let _ = tx.send(UiMsg::NodeState(node.id.clone(), state));
-        if node.id == LOCAL_NODE_ID {
-            let msg = match &health {
-                Ok(h) => Ok(h.clone()),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(UiMsg::Health(msg));
-        }
+        let health_msg = match &health {
+            Ok(h) => Ok(h.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send(UiMsg::NodeHealth(node.id.clone(), health_msg));
         let instances = if health.is_ok() {
             svc.list_instances(&node.id).await.unwrap_or_default()
         } else {
@@ -519,20 +572,36 @@ async fn events_loop(
         };
 
         let mut node_changed = false;
-        let connect = tokio::select! {
-            changed = selected.changed() => {
-                if changed.is_err() {
-                    return;
+        let connect_fut = client.events_connect();
+        tokio::pin!(connect_fut);
+        let connect = loop {
+            tokio::select! {
+                changed = selected.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let next_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+                    if next_node.as_deref() != Some(&node_id) {
+                        current_node = next_node;
+                        node_changed = true;
+                        break None;
+                    }
+                    // Same-node instance switch: keep connecting on the same node WS.
                 }
-                let next_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
-                if next_node.as_deref() != Some(&node_id) {
-                    current_node = next_node;
-                    continue;
-                }
-                None
+                res = &mut connect_fut => break Some(res),
             }
-            res = client.events_connect() => Some(res),
         };
+        if node_changed {
+            continue;
+        }
+
+        if let Some(Err(ref e)) = connect
+            && node_id == LOCAL_NODE_ID
+            && (e.code == "unauthorised" || e.message.contains("401"))
+        {
+            let _ = svc.client_of(&node_id, true);
+            continue;
+        }
 
         if let Some(Ok((mut socket, _))) = connect {
             loop {
@@ -599,6 +668,57 @@ async fn events_loop(
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
+}
+
+/// Execute a remote client call, retrying once with a refreshed token if the
+/// local daemon returned `401` (e.g. after a local daemon restart).
+async fn with_client_retry<F, Fut, T>(
+    svc: &NodeService,
+    node: &str,
+    op: F,
+) -> Result<T, MinewrapError>
+where
+    F: Fn(minewrap_remote::RemoteClient) -> Fut,
+    Fut: std::future::Future<Output = Result<T, MinewrapError>>,
+{
+    let client = svc.client_of(node, false)?;
+    match op(client).await {
+        Err(e) if node == LOCAL_NODE_ID && e.code == "unauthorised" => {
+            let fresh = svc.client_of(node, true)?;
+            op(fresh).await
+        }
+        other => other,
+    }
+}
+
+/// Resolve `$XDG_DOWNLOAD_DIR` -> `~/Downloads/<file>` -> `$HOME/<file>`.
+fn resolve_download_path(archive_filename: &str, backup_id: &str) -> PathBuf {
+    let raw_name = if archive_filename.trim().is_empty() {
+        format!("{backup_id}.tar.zst")
+    } else {
+        archive_filename.to_string()
+    };
+    let safe_name = Path::new(&raw_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("backup.tar.zst")
+        .to_string();
+
+    let dir = if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg)
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(home);
+        let downloads = home_path.join("Downloads");
+        if downloads.is_dir() {
+            downloads
+        } else {
+            home_path
+        }
+    } else {
+        PathBuf::from(".")
+    };
+    dir.join(safe_name)
 }
 
 /// UI → REST: start/stop/restart, stdin commands and instance/node
@@ -863,13 +983,15 @@ async fn command_loop(
                     ))));
                 }
             },
-            Cmd::ProbeNode(ref node) => match svc.probe_node(node).await {
-                Ok(st) => {
-                    let _ = tx.send(UiMsg::NodeState(node.clone(), st));
+            Cmd::ProbeNode(ref node) => match svc.probe_node_health(node).await {
+                Ok(h) => {
+                    let _ = tx.send(UiMsg::NodeState(node.clone(), NodeState::Connected));
+                    let _ = tx.send(UiMsg::NodeHealth(node.clone(), Ok(h)));
                 }
                 Err(e) => {
                     let state = minewrap_remote::RemoteClient::state_from_error(&e);
                     let _ = tx.send(UiMsg::NodeState(node.clone(), state));
+                    let _ = tx.send(UiMsg::NodeHealth(node.clone(), Err(e.to_string())));
                 }
             },
             Cmd::AddNode {
@@ -879,13 +1001,15 @@ async fn command_loop(
             } => match svc.add_remote_node(name.clone(), url.clone(), token.clone()) {
                 Ok(summary) => {
                     let id = summary.id.clone();
-                    match svc.probe_node(&id).await {
-                        Ok(st) => {
-                            let _ = tx.send(UiMsg::NodeState(id.clone(), st));
+                    match svc.probe_node_health(&id).await {
+                        Ok(h) => {
+                            let _ = tx.send(UiMsg::NodeState(id.clone(), NodeState::Connected));
+                            let _ = tx.send(UiMsg::NodeHealth(id.clone(), Ok(h)));
                         }
                         Err(e) => {
                             let state = minewrap_remote::RemoteClient::state_from_error(&e);
                             let _ = tx.send(UiMsg::NodeState(id.clone(), state));
+                            let _ = tx.send(UiMsg::NodeHealth(id.clone(), Err(e.to_string())));
                         }
                     }
                     refresh_instances(&svc, &tx).await;
@@ -907,165 +1031,233 @@ async fn command_loop(
                     let _ = tx.send(UiMsg::Error(format!("remove node: {e}")));
                 }
             },
-            Cmd::ListBackups(ref node, ref id) => match svc.client_of(node, false) {
-                Ok(client) => match client.list_backups(id).await {
-                    Ok(resp) => {
-                        let _ = tx.send(UiMsg::BackupsFetched(Ok(resp)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupsFetched(Err(format!("list backups: {e}"))));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupsFetched(Err(format!("list backups: {e}"))));
-                }
-            },
+            Cmd::ListBackups(ref node, ref id) => {
+                let res = with_client_retry(&svc, node, |c| {
+                    let id = id.clone();
+                    async move { c.list_backups(&id).await }
+                })
+                .await
+                .map_err(|e| format!("list backups: {e}"));
+                let _ = tx.send(UiMsg::BackupsFetched {
+                    node_id: node.clone(),
+                    instance_id: id.clone(),
+                    result: res,
+                });
+            }
             Cmd::TriggerBackup {
                 ref node,
                 ref instance,
                 ref mode,
                 ref engine,
                 ref tag,
-            } => match svc.client_of(node, false) {
-                Ok(client) => {
-                    let req = TriggerBackupRequest {
-                        mode: Some(mode.clone()),
-                        tag: tag.clone(),
-                        engine: Some(engine.clone()),
-                    };
-                    match client.trigger_backup(instance, &req).await {
-                        Ok(progress) => {
-                            let _ = tx.send(UiMsg::BackupTriggered(Ok(progress)));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiMsg::BackupTriggered(Err(format!(
-                                "trigger backup: {e}"
-                            ))));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupTriggered(Err(format!("trigger backup: {e}"))));
-                }
-            },
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let req = TriggerBackupRequest {
+                    mode: Some(mode.clone()),
+                    tag: tag.clone(),
+                    engine: Some(engine.clone()),
+                };
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let req = req.clone();
+                        async move { c.trigger_backup(&instance, &req).await }
+                    })
+                    .await
+                    .map_err(|e| format!("trigger backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupTriggered {
+                        node_id: node,
+                        instance_id: instance,
+                        result: res,
+                    });
+                });
+            }
             Cmd::GetBackupManifest(ref node, ref instance, ref backup_id) => {
-                match svc.client_of(node, false) {
-                    Ok(client) => match client.get_backup_manifest(instance, backup_id).await {
-                        Ok(manifest) => {
-                            let _ = tx.send(UiMsg::BackupManifestFetched(Ok(manifest)));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiMsg::BackupManifestFetched(Err(format!(
-                                "get backup manifest: {e}"
-                            ))));
-                        }
-                    },
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupManifestFetched(Err(format!(
-                            "get backup manifest: {e}"
-                        ))));
-                    }
-                }
+                let res = with_client_retry(&svc, node, |c| {
+                    let instance = instance.clone();
+                    let backup_id = backup_id.clone();
+                    async move { c.get_backup_manifest(&instance, &backup_id).await }
+                })
+                .await
+                .map_err(|e| format!("get backup manifest: {e}"));
+                let _ = tx.send(UiMsg::BackupManifestFetched {
+                    node_id: node.clone(),
+                    instance_id: instance.clone(),
+                    result: res,
+                });
             }
             Cmd::PinBackup {
                 ref node,
                 ref instance,
                 ref backup_id,
                 pinned,
-            } => match svc.client_of(node, false) {
-                Ok(client) => match client.pin_backup(instance, backup_id, pinned, None).await {
-                    Ok(record) => {
-                        let _ = tx.send(UiMsg::BackupPinned(Ok(record)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupPinned(Err(format!("pin backup: {e}"))));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupPinned(Err(format!("pin backup: {e}"))));
-                }
-            },
+            } => {
+                let res = with_client_retry(&svc, node, |c| {
+                    let instance = instance.clone();
+                    let backup_id = backup_id.clone();
+                    async move { c.pin_backup(&instance, &backup_id, pinned, None).await }
+                })
+                .await
+                .map_err(|e| format!("pin backup: {e}"));
+                let _ = tx.send(UiMsg::BackupPinned {
+                    node_id: node.clone(),
+                    instance_id: instance.clone(),
+                    result: res,
+                });
+            }
             Cmd::DeleteBackup {
                 ref node,
                 ref instance,
                 ref backup_id,
                 force,
-            } => match svc.client_of(node, false) {
-                Ok(client) => match client.delete_backup(instance, backup_id, force).await {
-                    Ok(()) => {
-                        let _ = tx.send(UiMsg::BackupDeleted(Ok(backup_id.clone())));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupDeleted(Err(format!("delete backup: {e}"))));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupDeleted(Err(format!("delete backup: {e}"))));
-                }
-            },
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let backup_id = backup_id.clone();
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let backup_id = backup_id.clone();
+                        async move { c.delete_backup(&instance, &backup_id, force).await }
+                    })
+                    .await
+                    .map(|()| backup_id)
+                    .map_err(|e| format!("delete backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupDeleted {
+                        node_id: node,
+                        instance_id: instance,
+                        result: res,
+                    });
+                });
+            }
             Cmd::RestoreBackup {
                 ref node,
                 ref instance,
                 ref backup_id,
+                ref scope,
                 skip_safety_snapshot,
                 restart_after,
-            } => match svc.client_of(node, false) {
-                Ok(client) => {
-                    let req = RestoreBackupRequest {
-                        scope: "full".to_string(),
-                        target_paths: None,
-                        skip_safety_snapshot,
-                        restart_after,
-                    };
-                    match client.restore_backup(instance, backup_id, &req).await {
-                        Ok(progress) => {
-                            let _ = tx.send(UiMsg::BackupRestoreStarted(Ok(progress)));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(UiMsg::BackupRestoreStarted(Err(format!(
-                                "restore backup: {e}"
-                            ))));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupRestoreStarted(Err(format!(
-                        "restore backup: {e}"
-                    ))));
-                }
-            },
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let backup_id = backup_id.clone();
+                let req = RestoreBackupRequest {
+                    scope: scope.clone(),
+                    target_paths: None,
+                    skip_safety_snapshot,
+                    restart_after,
+                };
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let backup_id = backup_id.clone();
+                        let req = req.clone();
+                        async move { c.restore_backup(&instance, &backup_id, &req).await }
+                    })
+                    .await
+                    .map_err(|e| format!("restore backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupRestoreStarted {
+                        node_id: node,
+                        instance_id: instance,
+                        result: res,
+                    });
+                });
+            }
             Cmd::PruneBackups {
                 ref node,
                 ref instance,
                 dry_run,
-            } => match svc.client_of(node, false) {
-                Ok(client) => match client.prune_backups(instance, dry_run).await {
-                    Ok(report) => {
-                        let _ = tx.send(UiMsg::BackupsPruned(Ok(report)));
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        async move { c.prune_backups(&instance, dry_run).await }
+                    })
+                    .await
+                    .map_err(|e| format!("prune backups: {e}"));
+                    let _ = tx.send(UiMsg::BackupsPruned {
+                        node_id: node,
+                        instance_id: instance,
+                        result: res,
+                    });
+                });
+            }
+            Cmd::VerifyBackup(ref node, ref instance, ref backup_id) => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let backup_id = backup_id.clone();
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let backup_id = backup_id.clone();
+                        async move { c.verify_backup(&instance, &backup_id).await }
+                    })
+                    .await
+                    .map_err(|e| format!("verify backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupVerified {
+                        node_id: node,
+                        instance_id: instance,
+                        backup_id,
+                        result: res,
+                    });
+                });
+            }
+            Cmd::DownloadBackup {
+                ref node,
+                ref instance,
+                ref backup_id,
+                ref archive_filename,
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let backup_id = backup_id.clone();
+                let dest = resolve_download_path(archive_filename, &backup_id);
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let backup_id = backup_id.clone();
+                        let dest = dest.clone();
+                        async move { c.download_backup_to_path(&instance, &backup_id, &dest).await }
+                    })
+                    .await
+                    .map(|bytes| (dest, bytes))
+                    .map_err(|e| format!("download backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupDownloaded {
+                        node_id: node,
+                        instance_id: instance,
+                        backup_id,
+                        result: res,
+                    });
+                });
+            }
+            Cmd::RestartLocalDaemon => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let config_path = PathBuf::from(&svc.config_path);
+                    let res = crate::daemon::restart_local_daemon_async(&config_path, &svc.local)
+                        .await;
+                    if res.is_ok() {
+                        let _ = svc.client_of(LOCAL_NODE_ID, true);
+                        poll_once(&svc, &tx).await;
                     }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupsPruned(Err(format!("prune backups: {e}"))));
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(UiMsg::BackupsPruned(Err(format!("prune backups: {e}"))));
-                }
-            },
-            Cmd::GetBackupDownloadUrl(ref node, ref instance, ref backup_id) => {
-                match svc.client_of(node, false) {
-                    Ok(client) => {
-                        let url = format!(
-                            "{}/api/v1/instances/{instance}/backups/{backup_id}/download",
-                            client.base()
-                        );
-                        let _ = tx.send(UiMsg::BackupDownloadUrl(Ok(url)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiMsg::BackupDownloadUrl(Err(format!(
-                            "download url: {e}"
-                        ))));
-                    }
-                }
+                    let _ = tx.send(UiMsg::LocalDaemonRestarted(res));
+                });
             }
         }
         // Reflect the new state immediately instead of waiting for the tick.

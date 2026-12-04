@@ -159,6 +159,7 @@ export component App inherits Window {
     in-out property <int> sel-lo: -1;
     in-out property <int> sel-hi: -1;
     in-out property <bool> daemon-ok: false;
+    in-out property <bool> daemon-outdated: false;
     in-out property <string> daemon-info: "connecting…";
     in-out property <bool> ws-live: false;
     in-out property <string> status: "";
@@ -247,6 +248,10 @@ export component App inherits Window {
     in-out property <string> nodes-view-error: "";
 
     // --- Backups panel ---
+    in-out property <bool> backups-daemon-supported: true;
+    in-out property <string> backups-daemon-version: "";
+    in-out property <bool> backups-node-is-local: true;
+    in-out property <bool> daemon-restarting: false;
     in-out property <string> backup-trigger-mode: "world";
     in-out property <string> backup-trigger-engine: "tar_zst";
     in-out property <string> backup-trigger-tag: "";
@@ -275,6 +280,8 @@ export component App inherits Window {
     in-out property <string> backup-restore-id: "";
     in-out property <string> backup-restore-ts: "";
     in-out property <string> backup-restore-sha256: "";
+    in-out property <string> backup-restore-engine: "tar_zst";
+    in-out property <string> backup-restore-scope: "full";
     in-out property <bool> backup-restore-pre-snapshot: true;
     in-out property <bool> backup-restore-restart-after: false;
 
@@ -349,9 +356,11 @@ export component App inherits Window {
     callback backup-verify(string);
     callback backup-download(string);
     callback backup-request-restore(string);
-    callback backup-confirm-restore(string, bool, bool);
+    callback backup-confirm-restore(string, string, bool, bool);
     callback backup-cancel-restore();
     callback backup-request-delete(string, bool);
+    callback backup-restart-local-daemon();
+    callback backup-poll-progress();
 
     pure function can-start(code: int) -> bool {
         return code == 3 || code == 4 || code == 6;
@@ -734,6 +743,10 @@ export component App inherits Window {
                                 is-narrow: root.is-narrow;
                                 instance-name: root.instance-name;
                                 instance-id: root.selected-id;
+                                daemon-supported: root.backups-daemon-supported;
+                                daemon-version: root.backups-daemon-version;
+                                node-is-local: root.backups-node-is-local;
+                                daemon-restarting: root.daemon-restarting;
                                 trigger-mode <=> root.backup-trigger-mode;
                                 trigger-engine <=> root.backup-trigger-engine;
                                 trigger-tag <=> root.backup-trigger-tag;
@@ -768,6 +781,7 @@ export component App inherits Window {
                                 download-backup(id) => { root.backup-download(id); }
                                 request-restore(id) => { root.backup-request-restore(id); }
                                 request-delete(id, pinned) => { root.backup-request-delete(id, pinned); }
+                                restart-local-daemon => { root.backup-restart-local-daemon(); }
                             }
 
                             if root.settings-tab == 6: NodesView {
@@ -831,12 +845,14 @@ export component App inherits Window {
                             width: 8px;
                             height: 8px;
                             border-radius: Theme.shape-full;
-                            background: root.daemon-ok ? Theme.status-online : Theme.status-crashed;
+                            background: root.daemon-ok
+                                ? (root.daemon-outdated ? Theme.status-starting : Theme.status-online)
+                                : Theme.status-crashed;
                         }
                     }
                     Text {
                         text: root.daemon-info;
-                        color: Theme.on-surface-variant;
+                        color: root.daemon-outdated ? Theme.status-starting : Theme.on-surface-variant;
                         font-size: Theme.label-sm;
                         vertical-alignment: center;
                     }
@@ -915,7 +931,10 @@ export component App inherits Window {
         open: root.confirm-open;
         title: root.confirm-title;
         message: root.confirm-text;
-        danger: root.confirm-action == "remove" || root.confirm-action == "delete-backup";
+        danger: root.confirm-action == "remove"
+            || root.confirm-action == "delete-backup"
+            || root.confirm-action == "prune-backups"
+            || root.confirm-action == "restart-local-daemon";
         yes => { root.confirm-yes(); }
         no => { root.confirm-no(); }
     }
@@ -927,16 +946,27 @@ export component App inherits Window {
         backup-id: root.backup-restore-id;
         backup-timestamp: root.backup-restore-ts;
         backup-sha256: root.backup-restore-sha256;
+        backup-engine: root.backup-restore-engine;
+        scope <=> root.backup-restore-scope;
         pre-restore-snapshot <=> root.backup-restore-pre-snapshot;
         restart-after <=> root.backup-restore-restart-after;
         confirm => {
             root.backup-confirm-restore(
                 root.backup-restore-id,
+                root.backup-restore-scope,
                 root.backup-restore-pre-snapshot,
                 root.backup-restore-restart-after,
             );
         }
         cancel => { root.backup-cancel-restore(); }
+    }
+
+    Timer {
+        interval: 3s;
+        running: root.backup-progress-active;
+        triggered => {
+            root.backup-poll-progress();
+        }
     }
 
     Timer {

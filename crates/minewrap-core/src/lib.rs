@@ -27,7 +27,7 @@ pub use config::{
     BackupConfig, BackupDefaults, BackupEngine, BackupMode, BackupNotifyConfig,
     BackupScheduleConfig, DaemonConfig, DaemonSettings, DiscordConfig, ExternalEngineConfig,
     InstanceConfig, InstanceDefaults, ProbeConfig, RemoteTargetConfig, RestartConfig,
-    RetentionConfig,
+    RetentionConfig, normalize_cron_expr,
 };
 pub use discord::{
     Notifier, build_backup_completed_embed, build_backup_failed_embed, build_backup_started_embed,

@@ -97,7 +97,12 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
                 io::Error::last_os_error()
             ));
         }
-        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize
+        } else {
+            stat.f_bsize
+        };
+        Ok((stat.f_bavail as u64).saturating_mul(block_size as u64))
     }
 
     #[cfg(not(unix))]
@@ -244,12 +249,15 @@ fn write_tar_entries<W: Write, F: FnMut(u64, u64)>(
     let mut bytes_done = 0u64;
 
     for entry in &discovery.files {
-        builder
-            .append_path_with_name(&entry.abs_path, &entry.rel_path)
-            .map_err(|e| format!("tar append {:?}: {e}", entry.rel_path))?;
+        if let Err(e) = builder.append_path_with_name(&entry.abs_path, &entry.rel_path) {
+            if e.kind() == io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(format!("tar append {:?}: {e}", entry.rel_path));
+        }
         files_done += 1;
         bytes_done = bytes_done.saturating_add(entry.size_bytes);
-        on_progress(files_done, bytes_done);
+        on_progress(bytes_done, files_done);
     }
 
     let writer = builder
@@ -372,5 +380,44 @@ mod tests {
         let err = check_disk_preflight(&dir, u64::MAX / 2, 1.15, 1024).unwrap_err();
         assert!(err.contains("insufficient disk space"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_callback_reports_bytes_then_files_and_skips_vanished() {
+        let work = unique_tmp("progress-work");
+        let out = unique_tmp("progress-out");
+        std::fs::create_dir_all(work.join("world")).unwrap();
+        std::fs::write(work.join("world/level.dat"), vec![b'x'; 200]).unwrap();
+        std::fs::write(work.join("server.properties"), vec![b'y'; 50]).unwrap();
+
+        let mut discovery = discover_backup_files(&work, &BackupConfig::default(), None).unwrap();
+        // Inject a vanished file to simulate a log/temp file deleted mid-tar.
+        discovery.files.push(crate::backup::discovery::DiscoveredFile {
+            abs_path: work.join("vanished.tmp"),
+            rel_path: PathBuf::from("vanished.tmp"),
+            size_bytes: 99,
+        });
+
+        let mut events = Vec::new();
+        let res = create_archive(
+            &out,
+            "prog-test",
+            BackupEngine::TarZst,
+            3,
+            true,
+            &discovery,
+            |bytes, files| events.push((bytes, files)),
+        )
+        .unwrap();
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, 1);
+        assert_eq!(events[1].1, 2);
+        assert!(events[0].0 < events[1].0);
+        assert_eq!(events[1].0, 250);
+        assert_eq!(res.file_count, 2);
+
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

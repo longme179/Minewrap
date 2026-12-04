@@ -115,6 +115,8 @@ pub struct HealthResponse {
     pub status: String,
     pub api_version: String,
     pub daemon_version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 // --- v1.10.0 (P0 daemon-first): typed DTOs the GUI needs without
@@ -380,6 +382,12 @@ pub struct BackupProgressDto {
     pub job_id: String,
     pub instance_id: String,
     pub status: String,
+    #[serde(default)]
+    pub job_kind: String,
+    #[serde(default)]
+    pub trigger: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
     pub bytes_processed: u64,
     pub bytes_total_est: u64,
     pub files_processed: u64,
@@ -442,6 +450,16 @@ pub struct PruneReportDto {
     pub reclaimed_bytes: u64,
     pub total_bytes_after: u64,
     pub dry_run: bool,
+}
+
+/// `POST /api/v1/instances/{id}/backups/{backup_id}/verify` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyBackupResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[cfg(test)]

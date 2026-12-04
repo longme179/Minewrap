@@ -577,12 +577,135 @@ pub struct BackupScheduleConfig {
     pub run_missed_on_boot: bool,
 }
 
+/// Normalize a cron expression for `cron::Schedule` (which requires 6 or 7
+/// fields: `sec min hour dom month dow [year]`). Standard 5-field Unix cron
+/// expressions (`min hour dom month dow`) are normalized by prepending `"0 "`.
+pub fn normalize_cron_expr(expr: &str) -> String {
+    let trimmed = expr.trim();
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() == 5 {
+        format!("0 {}", fields.join(" "))
+    } else {
+        fields.join(" ")
+    }
+}
+
+fn validate_cron_atom(atom: &str, min: u32, max: u32, aliases: &[(&str, u32)]) -> Result<u32, String> {
+    let upper = atom.to_ascii_uppercase();
+    if let Some((_, val)) = aliases.iter().find(|(name, _)| *name == upper) {
+        return Ok(*val);
+    }
+    let val: u32 = atom
+        .parse()
+        .map_err(|_| format!("invalid cron token {atom:?}"))?;
+    if val < min || val > max {
+        return Err(format!("cron value {val} out of range {min}..={max}"));
+    }
+    Ok(val)
+}
+
+fn validate_cron_field(
+    field: &str,
+    min: u32,
+    max: u32,
+    allow_question: bool,
+    aliases: &[(&str, u32)],
+) -> Result<(), String> {
+    if field.is_empty() {
+        return Err("empty cron field".into());
+    }
+    for item in field.split(',') {
+        if item.is_empty() {
+            return Err(format!("empty list item in cron field {field:?}"));
+        }
+        let (base, step) = match item.split_once('/') {
+            Some((b, s)) => {
+                if s.contains('/') {
+                    return Err(format!("invalid step syntax in cron field {item:?}"));
+                }
+                let step_val: u32 = s
+                    .parse()
+                    .map_err(|_| format!("invalid cron step {s:?}"))?;
+                if step_val == 0 {
+                    return Err("cron step must be >= 1".into());
+                }
+                (b, Some(step_val))
+            }
+            None => (item, None),
+        };
+        if base == "*" {
+            continue;
+        }
+        if base == "?" {
+            if allow_question && step.is_none() {
+                continue;
+            }
+            return Err(format!("unexpected '?' in cron field {item:?}"));
+        }
+        if let Some((a, b)) = base.split_once('-') {
+            let start = validate_cron_atom(a, min, max, aliases)?;
+            let end = validate_cron_atom(b, min, max, aliases)?;
+            if start > end {
+                return Err(format!("cron range {start}-{end} is inverted"));
+            }
+        } else {
+            validate_cron_atom(base, min, max, aliases)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_cron_expr(expr: &str) -> Result<(), String> {
+    const MONTHS: &[(&str, u32)] = &[
+        ("JAN", 1), ("FEB", 2), ("MAR", 3), ("APR", 4), ("MAY", 5), ("JUN", 6),
+        ("JUL", 7), ("AUG", 8), ("SEP", 9), ("OCT", 10), ("NOV", 11), ("DEC", 12),
+    ];
+    const DOW: &[(&str, u32)] = &[
+        ("SUN", 0), ("MON", 1), ("TUE", 2), ("WED", 3),
+        ("THU", 4), ("FRI", 5), ("SAT", 6),
+    ];
+
+    let trimmed = expr.trim();
+    if trimmed.starts_with('@') {
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly"
+        ) {
+            return Ok(());
+        }
+        return Err(format!("unsupported cron macro {trimmed:?}"));
+    }
+
+    let normalized = normalize_cron_expr(trimmed);
+    let fields: Vec<&str> = normalized.split_whitespace().collect();
+    if fields.len() != 6 && fields.len() != 7 {
+        return Err(format!(
+            "backup.schedule.cron must have 5, 6, or 7 fields (got {})",
+            trimmed.split_whitespace().count()
+        ));
+    }
+    validate_cron_field(fields[0], 0, 59, false, &[])?;
+    validate_cron_field(fields[1], 0, 59, false, &[])?;
+    validate_cron_field(fields[2], 0, 23, false, &[])?;
+    validate_cron_field(fields[3], 1, 31, true, &[])?;
+    validate_cron_field(fields[4], 1, 12, false, MONTHS)?;
+    validate_cron_field(fields[5], 0, 7, true, DOW)?;
+    if fields.len() == 7 {
+        validate_cron_field(fields[6], 1970, 2099, false, &[])?;
+    }
+    Ok(())
+}
+
 impl BackupScheduleConfig {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(mins) = self.interval_minutes {
             if mins == 0 {
                 return Err("backup.schedule.interval_minutes must be >= 1".into());
             }
+        }
+        if let Some(cron_expr) = self.cron.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_cron_expr(cron_expr)?;
         }
         if self.enabled {
             let has_cron = self
@@ -687,7 +810,7 @@ pub enum RemoteTargetConfig {
     Local {
         name: String,
         path: String,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "prune_remote")]
         retain_remote: bool,
     },
     S3 {
@@ -700,7 +823,7 @@ pub enum RemoteTargetConfig {
         #[serde(default = "default_s3_region")]
         region: String,
         credentials_env: String,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "prune_remote")]
         retain_remote: bool,
     },
     Sftp {
@@ -714,14 +837,16 @@ pub enum RemoteTargetConfig {
         key_path: Option<String>,
         #[serde(default)]
         credentials_env: Option<String>,
-        #[serde(default = "default_true")]
+        #[serde(default)]
+        host_key_fingerprint: Option<String>,
+        #[serde(default = "default_true", alias = "prune_remote")]
         retain_remote: bool,
     },
     WebDav {
         name: String,
         url: String,
         credentials_env: String,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "prune_remote")]
         retain_remote: bool,
     },
     Rclone {
@@ -730,7 +855,7 @@ pub enum RemoteTargetConfig {
         remote_path: String,
         #[serde(default)]
         extra_flags: Vec<String>,
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", alias = "prune_remote")]
         retain_remote: bool,
     },
 }
@@ -1307,6 +1432,13 @@ impl DaemonConfig {
             }
         }
 
+        if let Some(backup_val) = patch.get("backup") {
+            let backup_cfg: BackupConfig = serde_json::from_value(backup_val.clone())
+                .map_err(|e| format!("invalid backup config: {e}"))?;
+            backup_cfg.validate()?;
+            inst.backup = backup_cfg;
+        }
+
         inst.validate()?;
         candidate.validate()?;
         *self = candidate;
@@ -1650,5 +1782,71 @@ enabled = true
 engine = "kopia"
 "#;
         assert!(DaemonConfig::parse_toml(missing_external).is_err());
+    }
+
+    #[test]
+    fn cron_normalization_and_validation() {
+        assert_eq!(normalize_cron_expr("0 3 * * *"), "0 0 3 * * *");
+        assert_eq!(normalize_cron_expr("  */15 * * * * "), "0 */15 * * * *");
+        assert_eq!(normalize_cron_expr("0 0 11 * * *"), "0 0 11 * * *");
+
+        for valid in ["0 3 * * *", "*/15 * * * *", "0 0 11 * * *", "0 0 11 * * * 2026", "@daily"] {
+            let sched = BackupScheduleConfig {
+                enabled: true,
+                cron: Some(valid.to_string()),
+                ..Default::default()
+            };
+            assert!(sched.validate().is_ok(), "expected valid cron {valid:?}");
+        }
+
+        for invalid in ["invalid", "* * *", "60 * * * *", "0 25 * * *", "0 0 11 * * * * *"] {
+            let sched = BackupScheduleConfig {
+                enabled: false,
+                cron: Some(invalid.to_string()),
+                ..Default::default()
+            };
+            assert!(sched.validate().is_err(), "expected invalid cron {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn patch_instance_supports_backup_and_validates() {
+        let mut cfg = DaemonConfig::parse_toml(
+            r#"
+[[instances]]
+id = "survival"
+work_dir = "/srv/survival"
+"#,
+        )
+        .unwrap();
+        cfg.patch_instance(
+            "survival",
+            serde_json::json!({
+                "backup": {
+                    "enabled": true,
+                    "mode": "full",
+                    "schedule": { "enabled": true, "cron": "0 4 * * *" }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(cfg.instances[0].backup.enabled);
+        assert_eq!(cfg.instances[0].backup.mode, BackupMode::Full);
+
+        // Invalid backup cron must not mutate existing config.
+        let err = cfg
+            .patch_instance(
+                "survival",
+                serde_json::json!({
+                    "backup": {
+                        "enabled": true,
+                        "mode": "world",
+                        "schedule": { "enabled": true, "cron": "bad-cron" }
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert!(err.contains("cron"));
+        assert_eq!(cfg.instances[0].backup.mode, BackupMode::Full);
     }
 }

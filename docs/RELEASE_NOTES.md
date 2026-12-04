@@ -1,5 +1,12 @@
 # Release notes
 
+## v1.12.2
+
+- **Fixed `gone: 404 from remote` on the Backups tab.** A stale `minewrapd` (<= v1.11.x) that outlived a GUI upgrade was silently reused (all versions report `api_version 1.0`) and returned 404 for the new `/backups` routes. The daemon now advertises `capabilities` in `/health`, the GUI tracks `daemon_version` per node, highlights outdated daemons in the status bar, shows a **Daemon Upgrade Required** card (with a double-confirmed **Restart Local Daemon** action) instead of the raw error, and `minewrap-remote` now preserves the daemon's 404 `detail`.
+- **Backup data-safety fixes.** `SelectedPaths` restore no longer swaps/deletes whole top-level directories (e.g. restoring one player file wiped `world/`); `backup_id` is validated against path traversal; multi-dimension servers now wait for the full `Saved the game` flush; `save-on` is only cleared from the crash marker once it is actually delivered; restore stop-timeout/crash-restart races fixed; pinned/not-found/I-O errors map to `409`/`404`/`500`; invalid `scope`/`mode`/`engine` return `422`; concurrent jobs return `409`.
+- **Working Verify / Download / Prune / Restore in the GUI.** Verify calls the real `POST .../verify`, Download streams an authenticated archive to `~/Downloads`, Prune does a `dry_run` preview before confirming, Restore gains a `full`/`world_only` scope, long operations no longer freeze the UI, and responses are scoped to `(node, instance)` to avoid stale paints.
+- **Engines & remotes.** `restic`/`kopia` verify, delete/forget and retention wired up (kopia no longer mutates the global policy); SFTP creates parent dirs recursively and supports `host_key_fingerprint`; WebDAV creates collections; S3/R2 gets timeouts and correct default region; 5-field cron expressions are normalised and validated; `[instances.backup]` is readable/writable via `GET/PUT /config`; Discord no longer posts "Backup completed" after restores.
+
 ## v1.12.1
 
 - **UI Alignment & Contrast Polish (`minewrap-gui`).**

@@ -43,6 +43,8 @@ const WORLD_CONFIG_FILES: &[&str] = &[
     "spigot.yml",
     "paper-global.yml",
     "paper-world-defaults.yml",
+    "config/paper-global.yml",
+    "config/paper-world-defaults.yml",
 ];
 
 const WORLD_SKIP_TOP_DIRS: &[&str] = &["logs", "crash-reports", ".mixin.out", "libraries", "versions"];

@@ -61,14 +61,24 @@ pub fn spawn(mgr: Arc<InstanceManager>) -> tokio::task::JoinHandle<()> {
                             handle_state_change(&mgr, &mut per, sc);
                         }
                         Some(Event::BackupProgress(bp)) => {
-                            if bp.status == BackupStatus::Preflight && started_jobs.insert(bp.job_id.clone()) {
-                                spawn_backup_started(mgr.clone(), bp.instance_id);
+                            if bp.job_kind == "backup"
+                                && bp.status == BackupStatus::Preflight
+                                && started_jobs.insert(bp.job_id.clone())
+                            {
+                                spawn_backup_started(
+                                    mgr.clone(),
+                                    bp.instance_id,
+                                    bp.mode,
+                                    bp.trigger,
+                                );
                             } else if matches!(bp.status, BackupStatus::Completed | BackupStatus::Failed) {
                                 started_jobs.remove(&bp.job_id);
                             }
                         }
                         Some(Event::BackupCompleted(bc)) => {
-                            spawn_backup_completed(mgr.clone(), bc);
+                            if bc.job_kind == "backup" {
+                                spawn_backup_completed(mgr.clone(), bc);
+                            }
                         }
                         Some(_) => {}
                         None => break,
@@ -231,7 +241,12 @@ fn spawn_periodic(mgr: Arc<InstanceManager>, id: String, cfg: minewrap_core::Dis
     });
 }
 
-fn spawn_backup_started(mgr: Arc<InstanceManager>, instance_id: String) {
+fn spawn_backup_started(
+    mgr: Arc<InstanceManager>,
+    instance_id: String,
+    mode: Option<minewrap_core::config::BackupMode>,
+    trigger: Option<BackupTrigger>,
+) {
     tokio::spawn(async move {
         let Some(cfg) = mgr.config_of(&instance_id) else {
             return;
@@ -247,8 +262,8 @@ fn spawn_backup_started(mgr: Arc<InstanceManager>, instance_id: String) {
         );
         let embed = build_backup_started_embed(
             cfg.display_name(),
-            cfg.backup.mode,
-            BackupTrigger::Manual,
+            mode.unwrap_or(cfg.backup.mode),
+            trigger.unwrap_or(BackupTrigger::Manual),
         );
         let _ = notifier
             .request(&format!("{}?wait=true", notifier.webhook()), "POST", &embed)

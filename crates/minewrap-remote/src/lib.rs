@@ -79,6 +79,15 @@ impl RemoteClient {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string(),
+            capabilities: v
+                .get("capabilities")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -416,13 +425,31 @@ impl RemoteClient {
     }
 
     // --- Backup endpoints ---
+}
 
+/// Percent-encode a single URL path segment (RFC 3986 unreserved: `A-Za-z0-9-._~`).
+pub fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+const NOT_FOUND_FALLBACK: &str = "404 from remote (endpoint not found — daemon may need upgrade)";
+
+impl RemoteClient {
     /// `GET /api/v1/instances/{id}/backups` — list backups + active job.
     pub async fn list_backups(
         &self,
         instance_id: &str,
     ) -> Result<types::BackupListResponse, MinewrapError> {
-        let url = format!("{}/api/v1/instances/{instance_id}/backups", self.base);
+        let eid = encode_path_segment(instance_id);
+        let url = format!("{}/api/v1/instances/{eid}/backups", self.base);
         let resp = self
             .http
             .get(&url)
@@ -439,7 +466,8 @@ impl RemoteClient {
         instance_id: &str,
         req: &types::TriggerBackupRequest,
     ) -> Result<types::BackupProgressDto, MinewrapError> {
-        let url = format!("{}/api/v1/instances/{instance_id}/backups", self.base);
+        let eid = encode_path_segment(instance_id);
+        let url = format!("{}/api/v1/instances/{eid}/backups", self.base);
         let resp = self
             .http
             .post(&url)
@@ -457,10 +485,9 @@ impl RemoteClient {
         instance_id: &str,
         backup_id: &str,
     ) -> Result<types::BackupManifestDto, MinewrapError> {
-        let url = format!(
-            "{}/api/v1/instances/{instance_id}/backups/{backup_id}",
-            self.base
-        );
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
+        let url = format!("{}/api/v1/instances/{eid}/backups/{ebid}", self.base);
         let resp = self
             .http
             .get(&url)
@@ -478,14 +505,17 @@ impl RemoteClient {
         backup_id: &str,
         force: bool,
     ) -> Result<(), MinewrapError> {
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
         let url = format!(
-            "{}/api/v1/instances/{instance_id}/backups/{backup_id}?force={force}",
+            "{}/api/v1/instances/{eid}/backups/{ebid}?force={force}",
             self.base
         );
         let resp = self
             .http
             .delete(&url)
             .header("Authorization", self.auth_header())
+            .timeout(std::time::Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| MinewrapError::offline(e.to_string()))?;
@@ -494,7 +524,11 @@ impl RemoteClient {
             return Err(MinewrapError::unauthorised("401 from remote"));
         }
         if status == 404 {
-            return Err(MinewrapError::gone("404 from remote"));
+            let msg = self
+                .error_detail(resp)
+                .await
+                .unwrap_or_else(|| NOT_FOUND_FALLBACK.to_string());
+            return Err(MinewrapError::gone(msg));
         }
         if status >= 400 {
             let detail = self
@@ -514,10 +548,9 @@ impl RemoteClient {
         pinned: bool,
         tag: Option<Option<String>>,
     ) -> Result<types::BackupRecordDto, MinewrapError> {
-        let url = format!(
-            "{}/api/v1/instances/{instance_id}/backups/{backup_id}",
-            self.base
-        );
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
+        let url = format!("{}/api/v1/instances/{eid}/backups/{ebid}", self.base);
         let body = types::PatchBackupRequest {
             tag,
             pinned: Some(pinned),
@@ -540,8 +573,10 @@ impl RemoteClient {
         backup_id: &str,
         req: &types::RestoreBackupRequest,
     ) -> Result<types::BackupProgressDto, MinewrapError> {
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
         let url = format!(
-            "{}/api/v1/instances/{instance_id}/backups/{backup_id}/restore",
+            "{}/api/v1/instances/{eid}/backups/{ebid}/restore",
             self.base
         );
         let resp = self
@@ -561,18 +596,129 @@ impl RemoteClient {
         instance_id: &str,
         dry_run: bool,
     ) -> Result<types::PruneReportDto, MinewrapError> {
+        let eid = encode_path_segment(instance_id);
         let url = format!(
-            "{}/api/v1/instances/{instance_id}/backups/prune?dry_run={dry_run}",
+            "{}/api/v1/instances/{eid}/backups/prune?dry_run={dry_run}",
             self.base
         );
         let resp = self
             .http
             .post(&url)
             .header("Authorization", self.auth_header())
+            .timeout(std::time::Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| MinewrapError::offline(e.to_string()))?;
         self.json_typed(resp).await
+    }
+
+    /// `POST /api/v1/instances/{id}/backups/{backup_id}/verify` — verify archive SHA-256 and stream.
+    pub async fn verify_backup(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+    ) -> Result<types::VerifyBackupResponse, MinewrapError> {
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
+        let url = format!("{}/api/v1/instances/{eid}/backups/{ebid}/verify", self.base);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `GET /api/v1/instances/{id}/backups/{backup_id}/download` — stream archive to `dest` via `.part` + atomic rename.
+    pub async fn download_backup_to_path(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        dest: &std::path::Path,
+    ) -> Result<u64, MinewrapError> {
+        let eid = encode_path_segment(instance_id);
+        let ebid = encode_path_segment(backup_id);
+        let url = format!(
+            "{}/api/v1/instances/{eid}/backups/{ebid}/download",
+            self.base
+        );
+        let mut resp = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .timeout(std::time::Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 401 {
+            return Err(MinewrapError::unauthorised("401 from remote"));
+        }
+        if status == 404 {
+            let msg = self
+                .error_detail(resp)
+                .await
+                .unwrap_or_else(|| NOT_FOUND_FALLBACK.to_string());
+            return Err(MinewrapError::gone(msg));
+        }
+        if status >= 400 {
+            let detail = self
+                .error_detail(resp)
+                .await
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(MinewrapError::invalid(detail));
+        }
+
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| MinewrapError::invalid(format!("create download dir: {e}")))?;
+            }
+        }
+        let part_path = match (dest.parent(), dest.file_name()) {
+            (Some(p), Some(name)) => p.join(format!("{}.part", name.to_string_lossy())),
+            _ => std::path::PathBuf::from(format!("{}.part", dest.display())),
+        };
+        let mut file = std::fs::File::create(&part_path)
+            .map_err(|e| MinewrapError::invalid(format!("create partial file: {e}")))?;
+
+        let mut total_bytes = 0u64;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    use std::io::Write;
+                    if let Err(e) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(MinewrapError::invalid(format!("write download: {e}")));
+                    }
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(MinewrapError::offline(format!("stream download: {e}")));
+                }
+            }
+        }
+        {
+            use std::io::Write;
+            if let Err(e) = file.flush() {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(MinewrapError::invalid(format!("flush download: {e}")));
+            }
+        }
+        drop(file);
+        std::fs::rename(&part_path, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            MinewrapError::invalid(format!("rename download: {e}"))
+        })?;
+        Ok(total_bytes)
     }
 
     /// Health with a connect/response timeout (used by the GUI's
@@ -598,7 +744,11 @@ impl RemoteClient {
             return Err(MinewrapError::unauthorised("401 from remote"));
         }
         if status == 404 {
-            return Err(MinewrapError::gone("404 from remote"));
+            let msg = self
+                .error_detail(resp)
+                .await
+                .unwrap_or_else(|| NOT_FOUND_FALLBACK.to_string());
+            return Err(MinewrapError::gone(msg));
         }
         if status >= 400 {
             let detail = self
@@ -613,11 +763,19 @@ impl RemoteClient {
     }
 
     async fn error_detail(&self, resp: reqwest::Response) -> Option<String> {
-        let v: serde_json::Value = resp.json().await.ok()?;
-        v.get("detail")
-            .and_then(|d| d.as_str())
-            .map(String::from)
-            .or_else(|| Some(v.to_string()))
+        let text = resp.text().await.ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return v
+                .get("detail")
+                .and_then(|d| d.as_str())
+                .map(String::from)
+                .or_else(|| Some(v.to_string()));
+        }
+        Some(trimmed.to_string())
     }
 
     /// Map a health-check failure to the Tauri `node:connection` state.
@@ -745,5 +903,62 @@ mod tests {
             .ws_request(&bad_token.console_ws_url("s"))
             .unwrap_err();
         assert_eq!(err.code, "invalid");
+    }
+
+    #[test]
+    fn encode_path_segment_encodes_reserved_chars() {
+        assert_eq!(encode_path_segment("srv-1_ok.zst~"), "srv-1_ok.zst~");
+        assert_eq!(
+            encode_path_segment("srv#1/a?b c%20"),
+            "srv%231%2Fa%3Fb%20c%2520"
+        );
+    }
+
+    #[test]
+    fn preserves_404_detail_and_uses_upgrade_fallback_on_empty_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                if idx == 0 {
+                    let body = r#"{"detail":"backup not found: xyz"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let client = RemoteClient::new(format!("http://{addr}"), "tok".into());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err1 = rt.block_on(client.list_backups("srv")).unwrap_err();
+        assert_eq!(err1.code, "gone");
+        assert_eq!(err1.message, "backup not found: xyz");
+
+        let err2 = rt.block_on(client.delete_backup("srv", "xyz", false)).unwrap_err();
+        assert_eq!(err2.code, "gone");
+        assert_eq!(
+            err2.message,
+            "404 from remote (endpoint not found — daemon may need upgrade)"
+        );
+
+        handle.join().unwrap();
     }
 }

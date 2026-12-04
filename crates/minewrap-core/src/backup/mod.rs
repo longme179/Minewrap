@@ -56,6 +56,12 @@ pub struct BackupProgress {
     pub job_id: String,
     pub instance_id: String,
     pub status: BackupStatus,
+    #[serde(default)]
+    pub job_kind: String,
+    #[serde(default)]
+    pub trigger: Option<BackupTrigger>,
+    #[serde(default)]
+    pub mode: Option<BackupMode>,
     pub bytes_processed: u64,
     pub bytes_total_est: u64,
     pub files_processed: u64,

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::backup::BackupProgress;
+use crate::backup::{BackupProgress, BackupTrigger};
+use crate::config::BackupMode;
 use crate::logs::LogLine;
 
 /// Wildcard topic: receives every topic (events WS).
@@ -44,6 +45,12 @@ pub struct BackupCompletedEvent {
     pub instance_id: String,
     pub job_id: String,
     pub backup_id: Option<String>,
+    #[serde(default)]
+    pub job_kind: String,
+    #[serde(default)]
+    pub trigger: Option<BackupTrigger>,
+    #[serde(default)]
+    pub mode: Option<BackupMode>,
     pub success: bool,
     pub error: Option<String>,
 }

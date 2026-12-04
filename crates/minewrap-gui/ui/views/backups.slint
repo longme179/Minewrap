@@ -15,6 +15,12 @@ export component BackupsView inherits VerticalLayout {
     in property <bool> is-compact: false;
     in property <bool> is-narrow: false;
 
+    // Daemon capability state
+    in property <bool> daemon-supported: true;
+    in property <string> daemon-version: "";
+    in property <bool> node-is-local: true;
+    in property <bool> daemon-restarting: false;
+
     // Trigger bar state
     in-out property <string> trigger-mode: "world";
     in-out property <string> trigger-engine: "tar_zst";
@@ -57,6 +63,7 @@ export component BackupsView inherits VerticalLayout {
     callback download-backup(string);
     callback request-restore(string);
     callback request-delete(string, bool);
+    callback restart-local-daemon();
 
     spacing: Theme.space-12;
 
@@ -97,7 +104,7 @@ export component BackupsView inherits VerticalLayout {
                 label: "Refresh";
                 variant: "outlined";
                 compact: true;
-                enabled: root.instance-id != "" && !root.loading;
+                enabled: root.instance-id != "" && !root.loading && root.daemon-supported;
                 clicked => { root.refresh-backups(); }
             }
         }
@@ -121,7 +128,7 @@ export component BackupsView inherits VerticalLayout {
                     M3Select {
                         model: ["world", "full"];
                         current-value <=> root.trigger-mode;
-                        enabled: root.instance-id != "" && !root.busy;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                     }
                 }
                 VerticalLayout {
@@ -135,7 +142,7 @@ export component BackupsView inherits VerticalLayout {
                     M3Select {
                         model: ["tar_zst", "tar_gz", "restic", "kopia"];
                         current-value <=> root.trigger-engine;
-                        enabled: root.instance-id != "" && !root.busy;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                     }
                 }
                 VerticalLayout {
@@ -149,9 +156,9 @@ export component BackupsView inherits VerticalLayout {
                     M3TextField {
                         text <=> root.trigger-tag;
                         placeholder-text: "e.g. pre-update";
-                        enabled: root.instance-id != "" && !root.busy;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         accepted(_) => {
-                            if (root.instance-id != "" && !root.busy) {
+                            if (root.instance-id != "" && !root.busy && root.daemon-supported) {
                                 root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                             }
                         }
@@ -162,7 +169,7 @@ export component BackupsView inherits VerticalLayout {
                     M3Button {
                         label: "Backup Now";
                         variant: "filled";
-                        enabled: root.instance-id != "" && !root.busy;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         clicked => {
                             root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                         }
@@ -173,7 +180,7 @@ export component BackupsView inherits VerticalLayout {
                     M3Button {
                         label: "Prune";
                         variant: "outlined";
-                        enabled: root.instance-id != "" && !root.busy;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         clicked => { root.prune-backups(); }
                     }
                 }
@@ -193,7 +200,7 @@ export component BackupsView inherits VerticalLayout {
                         M3Select {
                             model: ["world", "full"];
                             current-value <=> root.trigger-mode;
-                            enabled: root.instance-id != "" && !root.busy;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         }
                     }
                     VerticalLayout {
@@ -207,7 +214,7 @@ export component BackupsView inherits VerticalLayout {
                         M3Select {
                             model: ["tar_zst", "tar_gz", "restic", "kopia"];
                             current-value <=> root.trigger-engine;
-                            enabled: root.instance-id != "" && !root.busy;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         }
                     }
                 }
@@ -220,9 +227,9 @@ export component BackupsView inherits VerticalLayout {
                             min-width: 80px;
                             text <=> root.trigger-tag;
                             placeholder-text: "Tag (optional)";
-                            enabled: root.instance-id != "" && !root.busy;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                             accepted(_) => {
-                                if (root.instance-id != "" && !root.busy) {
+                                if (root.instance-id != "" && !root.busy && root.daemon-supported) {
                                     root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                                 }
                             }
@@ -234,7 +241,7 @@ export component BackupsView inherits VerticalLayout {
                             label: "Backup";
                             variant: "filled";
                             compact: true;
-                            enabled: root.instance-id != "" && !root.busy;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                             clicked => {
                                 root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                             }
@@ -246,7 +253,7 @@ export component BackupsView inherits VerticalLayout {
                             label: "Prune";
                             variant: "outlined";
                             compact: true;
-                            enabled: root.instance-id != "" && !root.busy;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                             clicked => { root.prune-backups(); }
                         }
                     }
@@ -259,6 +266,56 @@ export component BackupsView inherits VerticalLayout {
                 wrap: word-wrap;
             }
             if root.error-text != "": ErrorText { content: root.error-text; }
+        }
+    }
+
+    // ---- Daemon Upgrade Required Card ----
+    if !root.daemon-supported: TonalCard {
+        background: Theme.surface-container-high;
+        border-color: Theme.status-starting;
+        VerticalLayout {
+            padding: Theme.space-16;
+            spacing: Theme.space-8;
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                VerticalLayout {
+                    alignment: center;
+                    TelemetryChip {
+                        label: "Upgrade Required";
+                        accent-color: Theme.status-starting;
+                    }
+                }
+                Text {
+                    text: "Daemon Upgrade Required";
+                    color: Theme.on-surface;
+                    font-size: Theme.title-md;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: "minewrapd v" + (root.daemon-version == "" ? "?" : root.daemon-version) + " does not support Backups — requires >= v1.12.0.";
+                color: Theme.on-surface;
+                font-size: Theme.body-md;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Restart hint: systemctl --user restart minewrapd  or  kill -TERM $(pgrep minewrapd)";
+                color: Theme.on-surface-variant;
+                font-family: "Noto Sans Mono";
+                font-size: Theme.label-sm;
+                wrap: word-wrap;
+            }
+            if root.node-is-local: HorizontalLayout {
+                spacing: Theme.space-8;
+                M3Button {
+                    label: root.daemon-restarting ? "Restarting…" : "Restart Local Daemon";
+                    variant: "filled";
+                    enabled: !root.daemon-restarting;
+                    clicked => { root.restart-local-daemon(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
         }
     }
 
@@ -341,7 +398,7 @@ export component BackupsView inherits VerticalLayout {
                         }
                     }
 
-                    if root.instance-id != "" && root.backups.length == 0 && !root.loading: TonalCard {
+                    if root.instance-id != "" && root.backups.length == 0 && !root.loading && root.error-text == "" && root.daemon-supported: TonalCard {
                         VerticalLayout {
                             padding: Theme.space-24;
                             spacing: Theme.space-6;
@@ -497,7 +554,7 @@ export component BackupsView inherits VerticalLayout {
                                         label: "Verify";
                                         variant: "outlined";
                                         compact: true;
-                                        enabled: !root.busy;
+                                        enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
                                         clicked => { root.verify-backup(b.id); }
                                     }
                                 }
@@ -507,6 +564,7 @@ export component BackupsView inherits VerticalLayout {
                                         label: "Download";
                                         variant: "outlined";
                                         compact: true;
+                                        enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
                                         clicked => { root.download-backup(b.id); }
                                     }
                                 }
@@ -571,7 +629,7 @@ export component BackupsView inherits VerticalLayout {
                                             label: "Verify";
                                             variant: "outlined";
                                             compact: true;
-                                            enabled: !root.busy;
+                                            enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
                                             clicked => { root.verify-backup(b.id); }
                                         }
                                     }
@@ -581,6 +639,7 @@ export component BackupsView inherits VerticalLayout {
                                             label: "Download";
                                             variant: "outlined";
                                             compact: true;
+                                            enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
                                             clicked => { root.download-backup(b.id); }
                                         }
                                     }
@@ -873,6 +932,8 @@ export component RestoreConfirmDialog inherits Rectangle {
     in property <string> backup-id: "";
     in property <string> backup-timestamp: "";
     in property <string> backup-sha256: "";
+    in property <string> backup-engine: "tar_zst";
+    in-out property <string> scope: "full";
     in-out property <bool> pre-restore-snapshot: true;
     in-out property <bool> restart-after: false;
     callback confirm();
@@ -881,9 +942,15 @@ export component RestoreConfirmDialog inherits Rectangle {
     visible: root.open;
     background: Theme.scrim;
 
+    changed open => {
+        if (self.open) {
+            fs.focus();
+        }
+    }
+
     TouchArea { clicked => {} }
 
-    FocusScope {
+    fs := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.cancel();
@@ -893,7 +960,7 @@ export component RestoreConfirmDialog inherits Rectangle {
                 root.confirm();
                 return accept;
             }
-            return accept;
+            return reject;
         }
     }
 
@@ -901,7 +968,7 @@ export component RestoreConfirmDialog inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: min(480px, parent.width - 32px);
-        height: 320px;
+        height: 390px;
         background: Theme.surface-container-high;
         border-radius: Theme.shape-xl;
         border-width: Theme.hairline;
@@ -947,7 +1014,22 @@ export component RestoreConfirmDialog inherits Rectangle {
                     wrap: word-wrap;
                 }
             }
-            M3Checkbox {
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                Text {
+                    text: "Restore scope";
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-md;
+                    vertical-alignment: center;
+                }
+                M3Select {
+                    width: 150px;
+                    model: ["full", "world_only"];
+                    current-value <=> root.scope;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.backup-engine != "restic" && root.backup-engine != "kopia": M3Checkbox {
                 text: "Create pre-restore safety snapshot (recommended)";
                 checked <=> root.pre-restore-snapshot;
             }

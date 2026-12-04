@@ -32,13 +32,42 @@ use minewrap_core::events::{BackupCompletedEvent, Event, WILDCARD};
 use minewrap_core::{Control, ProcessState};
 use regex::Regex;
 
-use crate::backup_engines::{run_external_backup, run_external_prune, run_external_restore};
+use crate::backup_engines::{
+    delete_external_snapshot, run_external_backup, run_external_prune, run_external_restore,
+};
 use crate::backup_remotes::{delete_from_remote, upload_to_remote};
 use crate::instances::InstanceManager;
+
+/// Typed error for backup operations so REST handlers can map 404 vs 409 vs 500 accurately.
+#[derive(Debug, Clone)]
+pub enum BackupOpError {
+    NotFound(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for BackupOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(s) | Self::Conflict(s) | Self::Internal(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Generate a unique backup/restore job ID with high-entropy suffix.
+pub fn new_job_id(prefix: Option<&str>) -> String {
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let suffix = rand_u16();
+    match prefix {
+        Some(p) => format!("{p}-{ts}-{suffix:04x}"),
+        None => format!("{ts}-{suffix:04x}"),
+    }
+}
 
 /// Parameters for triggering a backup.
 #[derive(Debug, Clone, Default)]
 pub struct TriggerOptions {
+    pub job_id: Option<String>,
     pub trigger: Option<BackupTrigger>,
     pub mode: Option<BackupMode>,
     pub engine: Option<BackupEngine>,
@@ -49,19 +78,24 @@ pub struct TriggerOptions {
 pub struct BackupManager {
     mgr: Arc<InstanceManager>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    active_jobs: Mutex<HashMap<String, BackupProgress>>,
+    active_jobs: Arc<Mutex<HashMap<String, BackupProgress>>>,
     pending_recovery: Mutex<HashSet<String>>,
     http: reqwest::Client,
 }
 
 impl BackupManager {
     pub fn new(mgr: Arc<InstanceManager>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             mgr,
             locks: Mutex::new(HashMap::new()),
-            active_jobs: Mutex::new(HashMap::new()),
+            active_jobs: Arc::new(Mutex::new(HashMap::new())),
             pending_recovery: Mutex::new(HashSet::new()),
-            http: reqwest::Client::new(),
+            http,
         }
     }
 
@@ -99,6 +133,30 @@ impl BackupManager {
         guard.get(instance_id).cloned()
     }
 
+    /// Atomically reserve an active job slot for `progress.instance_id`, or fail
+    /// if another backup/restore job is already active.
+    pub fn try_queue_job(&self, progress: BackupProgress) -> Result<(), String> {
+        {
+            let mut guard = self.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(&progress.instance_id) {
+                return Err(format!(
+                    "backup or restore job already active for instance {}",
+                    progress.instance_id
+                ));
+            }
+            guard.insert(progress.instance_id.clone(), progress.clone());
+        }
+        self.mgr.bus().publish(&Event::BackupProgress(progress));
+        Ok(())
+    }
+
+    fn clear_active_job_if_matches(&self, instance_id: &str, job_id: &str) {
+        let mut guard = self.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(instance_id).map(|p| p.job_id.as_str()) == Some(job_id) {
+            guard.remove(instance_id);
+        }
+    }
+
     fn set_progress(&self, progress: BackupProgress) {
         {
             let mut guard = self.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,23 +189,44 @@ impl BackupManager {
     }
 
     /// Update `tag` and/or `pinned` on an existing backup record.
-    pub fn patch_record(
+    pub async fn patch_record(
         &self,
         instance_id: &str,
         backup_id: &str,
         tag: Option<Option<String>>,
         pinned: Option<bool>,
-    ) -> Result<BackupRecord, String> {
+    ) -> Result<BackupRecord, BackupOpError> {
+        let lock = self.lock_for(instance_id);
+        let _guard = lock.lock().await;
+
         let dir = self.instance_backup_dir(instance_id);
-        let mut manifest = read_manifest(&dir, backup_id)?;
+        let mut manifest = read_manifest(&dir, backup_id).map_err(BackupOpError::NotFound)?;
         if let Some(new_tag) = tag {
             manifest.record.tag = new_tag;
         }
         if let Some(new_pinned) = pinned {
             manifest.record.pinned = new_pinned;
         }
-        write_manifest(&dir, &manifest)?;
-        upsert_record(&dir, &manifest.record)?;
+        write_manifest(&dir, &manifest).map_err(BackupOpError::Internal)?;
+        upsert_record(&dir, &manifest.record).map_err(BackupOpError::Internal)?;
+        Ok(manifest.record)
+    }
+
+    /// Persist `verified` status on an existing backup record.
+    pub async fn mark_verified(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        verified: bool,
+    ) -> Result<BackupRecord, BackupOpError> {
+        let lock = self.lock_for(instance_id);
+        let _guard = lock.lock().await;
+
+        let dir = self.instance_backup_dir(instance_id);
+        let mut manifest = read_manifest(&dir, backup_id).map_err(BackupOpError::NotFound)?;
+        manifest.record.verified = verified;
+        write_manifest(&dir, &manifest).map_err(BackupOpError::Internal)?;
+        upsert_record(&dir, &manifest.record).map_err(BackupOpError::Internal)?;
         Ok(manifest.record)
     }
 
@@ -157,24 +236,43 @@ impl BackupManager {
         instance_id: &str,
         backup_id: &str,
         force: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), BackupOpError> {
         let lock = self.lock_for(instance_id);
         let _guard = lock.lock().await;
 
         let dir = self.instance_backup_dir(instance_id);
-        let mut records = load_index(&dir)?;
+        let mut records = load_index(&dir).map_err(BackupOpError::Internal)?;
         let idx = records
             .iter()
             .position(|r| r.id == backup_id)
-            .ok_or_else(|| format!("backup {backup_id} not found"))?;
+            .ok_or_else(|| BackupOpError::NotFound(format!("backup {backup_id} not found")))?;
         if records[idx].pinned && !force {
-            return Err(format!("backup {backup_id} is pinned (pass force=true)"));
+            return Err(BackupOpError::Conflict(format!(
+                "backup {backup_id} is pinned (pass force=true)"
+            )));
         }
         let record = records.remove(idx);
-        delete_record_files(&dir, &record)?;
-        save_index_atomic(&dir, &records)?;
+        delete_record_files(&dir, &record).map_err(BackupOpError::Internal)?;
+        save_index_atomic(&dir, &records).map_err(BackupOpError::Internal)?;
 
         if let Some(cfg) = self.mgr.config_of(instance_id) {
+            if matches!(record.engine, BackupEngine::Restic | BackupEngine::Kopia) {
+                if let Some(ext) = &cfg.backup.external {
+                    if let Err(e) = delete_external_snapshot(
+                        record.engine,
+                        ext,
+                        &record.sha256,
+                        &PathBuf::from(&cfg.work_dir),
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "minewrapd: external snapshot delete failed for {} ({}): {e}",
+                            record.id, record.sha256
+                        );
+                    }
+                }
+            }
             for remote in &cfg.backup.remotes {
                 if let Err(e) =
                     delete_from_remote(&self.http, remote, &record.archive_filename).await
@@ -230,7 +328,13 @@ impl BackupManager {
             BackupEngine::Restic | BackupEngine::Kopia
         ) {
             if let Some(ext) = &cfg.backup.external {
-                let _ = run_external_prune(cfg.backup.engine, ext, &cfg.backup.retention).await;
+                let _ = run_external_prune(
+                    cfg.backup.engine,
+                    ext,
+                    &cfg.backup.retention,
+                    &PathBuf::from(&cfg.work_dir),
+                )
+                .await;
             }
         }
         let total_after = plan.total_bytes_after;
@@ -302,6 +406,9 @@ impl BackupManager {
         if new_state != "online" {
             return;
         }
+        if self.active_job(instance_id).is_some() {
+            return;
+        }
         let dir = self.instance_backup_dir(instance_id);
         let was_pending = self
             .pending_recovery
@@ -310,9 +417,12 @@ impl BackupManager {
             .remove(instance_id);
         let has_marker = InProgressMarker::read(&dir).ok().flatten().is_some();
         if was_pending || has_marker {
-            self.mgr
-                .send_control(instance_id, Control::SendCommand("save-on".to_string()));
-            let _ = InProgressMarker::remove(&dir);
+            if self
+                .mgr
+                .send_control(instance_id, Control::SendCommand("save-on".to_string()))
+            {
+                let _ = InProgressMarker::remove(&dir);
+            }
         }
     }
 
@@ -336,24 +446,25 @@ impl BackupManager {
         instance_id: &str,
         opts: TriggerOptions,
     ) -> Result<BackupRecord, String> {
-        let cfg = self
-            .mgr
-            .config_of(instance_id)
-            .ok_or_else(|| format!("unknown instance: {instance_id}"))?;
+        let cfg = match self.mgr.config_of(instance_id) {
+            Some(c) => c,
+            None => {
+                if let Some(jid) = opts.job_id.as_deref() {
+                    self.clear_active_job_if_matches(instance_id, jid);
+                }
+                return Err(format!("unknown instance: {instance_id}"));
+            }
+        };
         let defaults = self.defaults();
         let trigger = opts.trigger.unwrap_or(BackupTrigger::Manual);
         let mode = opts.mode.unwrap_or(cfg.backup.mode);
         let engine = opts.engine.unwrap_or(cfg.backup.engine);
         let tag = opts.tag;
+        let job_id = opts.job_id.unwrap_or_else(|| new_job_id(None));
 
         let lock = self.lock_for(instance_id);
         let _guard = lock.lock().await;
 
-        let job_id = format!(
-            "{}-{:04x}",
-            Utc::now().format("%Y%m%dT%H%M%SZ"),
-            rand_u16()
-        );
         let started_at = Utc::now();
         let start_inst = Instant::now();
 
@@ -361,6 +472,9 @@ impl BackupManager {
             job_id: job_id.clone(),
             instance_id: instance_id.to_string(),
             status: BackupStatus::Preflight,
+            job_kind: "backup".to_string(),
+            trigger: Some(trigger),
+            mode: Some(mode),
             bytes_processed: 0,
             bytes_total_est: 0,
             files_processed: 0,
@@ -398,6 +512,9 @@ impl BackupManager {
                         instance_id: instance_id.to_string(),
                         job_id: progress.job_id.clone(),
                         backup_id: Some(record.id.clone()),
+                        job_kind: "backup".to_string(),
+                        trigger: Some(trigger),
+                        mode: Some(mode),
                         success: true,
                         error: None,
                     },
@@ -414,6 +531,9 @@ impl BackupManager {
                         instance_id: instance_id.to_string(),
                         job_id: progress.job_id.clone(),
                         backup_id: None,
+                        job_kind: "backup".to_string(),
+                        trigger: Some(trigger),
+                        mode: Some(mode),
                         success: false,
                         error: Some(err.clone()),
                     },
@@ -512,6 +632,7 @@ impl BackupManager {
             let dest_dir = backup_dir.clone();
             let stem = progress.job_id.clone();
             let bus = self.mgr.bus().clone();
+            let active_jobs = Arc::clone(&self.active_jobs);
             let base_progress = progress.clone();
 
             let archive_out = tokio::task::spawn_blocking(move || {
@@ -529,6 +650,9 @@ impl BackupManager {
                             let mut p = base_progress.clone();
                             p.bytes_processed = bytes;
                             p.files_processed = files_done;
+                            if let Ok(mut guard) = active_jobs.lock() {
+                                guard.insert(p.instance_id.clone(), p.clone());
+                            }
                             bus.publish(&Event::BackupProgress(p));
                         }
                     },
@@ -593,6 +717,7 @@ impl BackupManager {
                 &work_dir,
                 files_from.as_deref(),
                 &rel_paths,
+                &backup_cfg.exclude_globs,
                 &progress.job_id,
                 trigger,
                 mode,
@@ -642,6 +767,15 @@ impl BackupManager {
                     delete_from_remote(&self.http, remote, &evicted.archive_filename).await;
             }
         }
+        if matches!(engine, BackupEngine::Restic | BackupEngine::Kopia) {
+            if let Some(ext) = &backup_cfg.external {
+                if let Err(e) =
+                    run_external_prune(engine, ext, &backup_cfg.retention, &work_dir).await
+                {
+                    eprintln!("minewrapd: post-backup external prune failed for {instance_id}: {e}");
+                }
+            }
+        }
 
         Ok(record)
     }
@@ -652,12 +786,22 @@ impl BackupManager {
         defaults: &BackupDefaults,
     ) -> Result<(), String> {
         let mut sub = self.mgr.subscribe(instance_id);
-        self.mgr
-            .send_control(instance_id, Control::SendCommand("save-off".to_string()));
-        self.mgr.send_control(
+        if !self
+            .mgr
+            .send_control(instance_id, Control::SendCommand("save-off".to_string()))
+        {
+            return Err(format!(
+                "failed to send save-off to {instance_id}: instance not running"
+            ));
+        }
+        if !self.mgr.send_control(
             instance_id,
             Control::SendCommand("save-all flush".to_string()),
-        );
+        ) {
+            return Err(format!(
+                "failed to send save-all flush to {instance_id}: instance not running"
+            ));
+        }
 
         let custom_re = defaults
             .custom_save_done_regex
@@ -709,24 +853,27 @@ impl BackupManager {
         &self,
         instance_id: &str,
         req: RestoreRequest,
+        job_id: Option<String>,
     ) -> Result<RestoreResult, String> {
-        let cfg = self
-            .mgr
-            .config_of(instance_id)
-            .ok_or_else(|| format!("unknown instance: {instance_id}"))?;
+        let job_id = job_id.unwrap_or_else(|| new_job_id(Some("restore")));
+        let cfg = match self.mgr.config_of(instance_id) {
+            Some(c) => c,
+            None => {
+                self.clear_active_job_if_matches(instance_id, &job_id);
+                return Err(format!("unknown instance: {instance_id}"));
+            }
+        };
         let lock = self.lock_for(instance_id);
         let _guard = lock.lock().await;
 
         let start_inst = Instant::now();
-        let job_id = format!(
-            "restore-{}-{:04x}",
-            Utc::now().format("%Y%m%dT%H%M%SZ"),
-            rand_u16()
-        );
         let mut progress = BackupProgress {
             job_id: job_id.clone(),
             instance_id: instance_id.to_string(),
             status: BackupStatus::Restoring,
+            job_kind: "restore".to_string(),
+            trigger: None,
+            mode: None,
             bytes_processed: 0,
             bytes_total_est: 0,
             files_processed: 0,
@@ -751,6 +898,9 @@ impl BackupManager {
                         instance_id: instance_id.to_string(),
                         job_id: progress.job_id.clone(),
                         backup_id: Some(req.backup_id),
+                        job_kind: "restore".to_string(),
+                        trigger: None,
+                        mode: None,
                         success: true,
                         error: None,
                     },
@@ -767,6 +917,9 @@ impl BackupManager {
                         instance_id: instance_id.to_string(),
                         job_id: progress.job_id.clone(),
                         backup_id: Some(req.backup_id),
+                        job_kind: "restore".to_string(),
+                        trigger: None,
+                        mode: None,
                         success: false,
                         error: Some(err.clone()),
                     },
@@ -804,30 +957,28 @@ impl BackupManager {
             .map_err(|e| format!("restore verify panicked: {e}"))??;
         }
 
-        // Stop server if currently running.
+        // Stop server if not already settled offline (including Crashed with pending restart_at).
         let needs_stop = self
             .mgr
             .snapshot_of(instance_id)
-            .map(|s| {
-                matches!(
-                    s.process.state,
-                    ProcessState::Starting | ProcessState::Online | ProcessState::Stopping
-                )
-            })
+            .map(|s| s.process.state != ProcessState::Offline)
             .unwrap_or(false);
         if needs_stop {
             self.mgr.send_control(instance_id, Control::Stop);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let (stop_timeout, kill_grace) = {
+                let daemon = self.mgr.daemon.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    daemon.daemon.defaults.stop_timeout,
+                    daemon.daemon.defaults.kill_grace_seconds,
+                )
+            };
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs_f64((stop_timeout + kill_grace + 2.0).max(1.0));
             loop {
                 let settled = self
                     .mgr
                     .snapshot_of(instance_id)
-                    .map(|s| {
-                        matches!(
-                            s.process.state,
-                            ProcessState::Offline | ProcessState::Crashed
-                        )
-                    })
+                    .map(|s| s.process.state == ProcessState::Offline)
                     .unwrap_or(true);
                 if settled {
                     break;
@@ -846,11 +997,10 @@ impl BackupManager {
             let wd = work_dir.clone();
             let bd = backup_dir.clone();
             let iid = instance_id.to_string();
-            let mode = cfg.backup.mode;
-            let engine = record.engine;
-            let zstd_level = self.defaults().zstd_level;
+            let backup_cfg = cfg.backup.clone();
+            let defaults = self.defaults();
             let snap_rec = tokio::task::spawn_blocking(move || {
-                create_pre_restore_snapshot(&wd, &bd, &iid, mode, engine, zstd_level)
+                create_pre_restore_snapshot(&wd, &bd, &iid, &backup_cfg, &defaults)
             })
             .await
             .map_err(|e| format!("pre-restore snapshot panicked: {e}"))??;
@@ -882,7 +1032,15 @@ impl BackupManager {
                     record.engine
                 )
             })?;
-            run_external_restore(record.engine, ext, &record.sha256, &work_dir, &req.scope).await?;
+            run_external_restore(
+                record.engine,
+                ext,
+                &record.sha256,
+                &work_dir,
+                &req.scope,
+                &record.world_names,
+            )
+            .await?;
             vec![work_dir.to_string_lossy().to_string()]
         };
 
@@ -912,11 +1070,12 @@ impl SaveOnGuard {
     fn disarm_and_restore(&mut self) {
         if self.armed {
             self.armed = false;
-            self.mgr.send_control(
+            if self.mgr.send_control(
                 &self.instance_id,
                 Control::SendCommand("save-on".to_string()),
-            );
-            let _ = InProgressMarker::remove(&self.backup_dir);
+            ) {
+                let _ = InProgressMarker::remove(&self.backup_dir);
+            }
         }
     }
 }
@@ -937,15 +1096,18 @@ pub fn is_save_done_line(line: &str, custom: Option<&Regex>) -> bool {
     line.contains("Saved the game")
         || line.contains("Saved the world")
         || line.contains("ThreadedAnvilChunkStorage: All dimensions are saved")
-        || line.contains("Saved chunks for")
 }
 
 fn rand_u16() -> u16 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    (nanos ^ (nanos >> 16)) as u16
+    let mixed = nanos ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64);
+    ((mixed >> 16) ^ mixed) as u16
 }
 
 /// Background scheduler that triggers scheduled backups (`cron` / `interval_minutes`).
@@ -955,10 +1117,12 @@ impl BackupScheduler {
     pub fn spawn(backups: Arc<BackupManager>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut last_runs: HashMap<String, DateTime<Utc>> = HashMap::new();
+            let mut first_seen: HashMap<String, DateTime<Utc>> = HashMap::new();
             let boot_time = Utc::now();
 
-            // Seed last_runs from existing index.json.
+            // Seed last_runs and first_seen from existing index.json.
             for id in backups.instance_manager().ids() {
+                first_seen.insert(id.clone(), boot_time);
                 if let Ok(records) = backups.list_records(&id) {
                     if let Some(newest) = records.first() {
                         last_runs.insert(id, newest.created_at);
@@ -972,6 +1136,19 @@ impl BackupScheduler {
                 let now = Utc::now();
                 let ids = backups.instance_manager().ids();
                 for id in ids {
+                    let is_new_instance = !first_seen.contains_key(&id);
+                    let seen_at = *first_seen.entry(id.clone()).or_insert(now);
+
+                    // Refresh last_runs if a newer manual/external backup completed.
+                    if let Ok(records) = backups.list_records(&id) {
+                        if let Some(newest) = records.first() {
+                            let entry = last_runs.entry(id.clone()).or_insert(newest.created_at);
+                            if newest.created_at > *entry {
+                                *entry = newest.created_at;
+                            }
+                        }
+                    }
+
                     let Some(cfg) = backups.instance_manager().config_of(&id) else {
                         continue;
                     };
@@ -990,10 +1167,10 @@ impl BackupScheduler {
                     }
 
                     let baseline = last_runs.get(&id).copied().unwrap_or_else(|| {
-                        if cfg.backup.schedule.run_missed_on_boot {
+                        if !is_new_instance && cfg.backup.schedule.run_missed_on_boot {
                             DateTime::<Utc>::UNIX_EPOCH
                         } else {
-                            boot_time
+                            seen_at
                         }
                     });
 
@@ -1029,7 +1206,8 @@ pub fn is_schedule_due(
         return false;
     }
     if let Some(cron_expr) = sched.cron.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(parsed) = cron::Schedule::from_str(cron_expr) {
+        let normalized = minewrap_core::normalize_cron_expr(cron_expr);
+        if let Ok(parsed) = cron::Schedule::from_str(&normalized) {
             if let Some(next) = parsed.after(&last_run).next() {
                 return next <= now;
             }

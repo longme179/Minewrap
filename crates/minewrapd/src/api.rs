@@ -126,6 +126,7 @@ async fn health() -> impl axum::response::IntoResponse {
         "status": "ok",
         "api_version": API_VERSION,
         "daemon_version": minewrap_core::CORE_VERSION,
+        "capabilities": ["backups", "java_wrapper"],
     }))
 }
 
@@ -532,6 +533,7 @@ async fn get_config(
                 "probe": cfg.probe,
                 "restart": cfg.restart,
                 "rcon": cfg.rcon,
+                "backup": cfg.backup,
                 "discord": {
                     "enabled": cfg.discord.enabled,
                     "webhook_set": cfg.discord.webhook_set(),
@@ -803,6 +805,22 @@ async fn toggle_mod(
 // Backup & Restore REST endpoints
 // ---------------------------------------------------------------------------
 
+fn validate_bid(bid: &str) -> Result<(), Response> {
+    minewrap_core::backup::manifest::validate_backup_id(bid)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": e}))).into_response())
+}
+
+fn backup_op_error_response(err: crate::backup_service::BackupOpError) -> Response {
+    use crate::backup_service::BackupOpError;
+    match err {
+        BackupOpError::NotFound(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+        BackupOpError::Conflict(e) => (StatusCode::CONFLICT, Json(json!({"detail": e}))).into_response(),
+        BackupOpError::Internal(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))).into_response()
+        }
+    }
+}
+
 async fn list_backups(
     axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
         Arc<InstanceManager>,
@@ -853,33 +871,63 @@ async fn trigger_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
-    if mgr.config_of(&id).is_none() {
+    let Some(cfg) = mgr.config_of(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("unknown instance: {id}")})),
         )
             .into_response();
-    }
+    };
     let val = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    let mode: Option<minewrap_core::config::BackupMode> = val
-        .get("mode")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let engine: Option<minewrap_core::config::BackupEngine> = val
-        .get("engine")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let tag: Option<String> = val
-        .get("tag")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string);
+    let mode: Option<minewrap_core::config::BackupMode> = match val.get("mode") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": format!("invalid backup mode: {e}")})),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
+    let engine: Option<minewrap_core::config::BackupEngine> = match val.get("engine") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(eng) => Some(eng),
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": format!("invalid backup engine: {e}")})),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
+    let tag: Option<String> = match val.get("tag") {
+        Some(v) if !v.is_null() => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": "tag must be a string"})),
+                )
+                    .into_response();
+            }
+        },
+        _ => None,
+    };
 
     let bm = mgr.backups();
+    let job_id = crate::backup_service::new_job_id(None);
     let queued = minewrap_core::backup::BackupProgress {
-        job_id: format!(
-            "queued-{}",
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        ),
+        job_id: job_id.clone(),
         instance_id: id.clone(),
         status: minewrap_core::backup::BackupStatus::Queued,
+        job_kind: "backup".to_string(),
+        trigger: Some(minewrap_core::backup::BackupTrigger::Manual),
+        mode: Some(mode.unwrap_or(cfg.backup.mode)),
         bytes_processed: 0,
         bytes_total_est: 0,
         files_processed: 0,
@@ -888,12 +936,16 @@ async fn trigger_backup(
         finished_at: None,
         error: None,
     };
+    if let Err(e) = bm.try_queue_job(queued.clone()) {
+        return (StatusCode::CONFLICT, Json(json!({"detail": e}))).into_response();
+    }
 
     tokio::spawn(async move {
         let _ = bm
             .run_backup(
                 &id,
                 crate::backup_service::TriggerOptions {
+                    job_id: Some(job_id),
                     trigger: Some(minewrap_core::backup::BackupTrigger::Manual),
                     mode,
                     engine,
@@ -916,6 +968,9 @@ async fn get_backup_manifest(
 ) -> impl axum::response::IntoResponse {
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
+    }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
     }
     if mgr.config_of(&id).is_none() {
         return (
@@ -942,6 +997,9 @@ async fn patch_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
     if mgr.config_of(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
@@ -951,9 +1009,9 @@ async fn patch_backup(
     }
     let tag: Option<Option<String>> = body.get("tag").map(|v| v.as_str().map(ToString::to_string));
     let pinned: Option<bool> = body.get("pinned").and_then(|v| v.as_bool());
-    match mgr.backups().patch_record(&id, &bid, tag, pinned) {
+    match mgr.backups().patch_record(&id, &bid, tag, pinned).await {
         Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+        Err(e) => backup_op_error_response(e),
     }
 }
 
@@ -969,6 +1027,9 @@ async fn pin_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
     if mgr.config_of(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
@@ -979,9 +1040,9 @@ async fn pin_backup(
     let pinned = body
         .and_then(|b| b.0.get("pinned").and_then(|v| v.as_bool()))
         .unwrap_or(true);
-    match mgr.backups().patch_record(&id, &bid, None, Some(pinned)) {
+    match mgr.backups().patch_record(&id, &bid, None, Some(pinned)).await {
         Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+        Err(e) => backup_op_error_response(e),
     }
 }
 
@@ -1003,6 +1064,9 @@ async fn delete_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
     if mgr.config_of(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
@@ -1012,10 +1076,7 @@ async fn delete_backup(
     }
     match mgr.backups().delete_backup(&id, &bid, q.force).await {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
-        Err(e) if e.contains("pinned") => {
-            (StatusCode::CONFLICT, Json(json!({"detail": e}))).into_response()
-        }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+        Err(e) => backup_op_error_response(e),
     }
 }
 
@@ -1031,6 +1092,9 @@ async fn restore_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
     if mgr.config_of(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
@@ -1038,20 +1102,57 @@ async fn restore_backup(
         )
             .into_response();
     }
-    let scope_str = body
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .unwrap_or("full");
+    let scope_str = match body.get("scope") {
+        None | Some(serde_json::Value::Null) => "full",
+        Some(v) => match v.as_str() {
+            Some(s) => s,
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": "scope must be a string"})),
+                )
+                    .into_response();
+            }
+        },
+    };
     let scope = match scope_str {
+        "full" => minewrap_core::backup::RestoreScope::Full,
         "world_only" | "world" => minewrap_core::backup::RestoreScope::WorldOnly,
         "selected_paths" => {
-            let paths = body
-                .get("target_paths")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                .unwrap_or_default();
+            let paths = match body.get("target_paths") {
+                Some(v) if !v.is_null() => match serde_json::from_value::<Vec<String>>(v.clone()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"detail": format!("invalid target_paths: {e}")})),
+                        )
+                            .into_response();
+                    }
+                },
+                _ => Vec::new(),
+            };
+            let paths: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if paths.is_empty() {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": "selected_paths restore requires non-empty target_paths"})),
+                )
+                    .into_response();
+            }
             minewrap_core::backup::RestoreScope::SelectedPaths(paths)
         }
-        _ => minewrap_core::backup::RestoreScope::Full,
+        other => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": format!("unknown restore scope: {other}")})),
+            )
+                .into_response();
+        }
     };
     let skip_safety_snapshot = body
         .get("skip_safety_snapshot")
@@ -1062,20 +1163,25 @@ async fn restore_backup(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let bm = mgr.backups();
+    if let Err(e) = bm.get_manifest(&id, &bid) {
+        return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
+    }
+
     let req = minewrap_core::backup::RestoreRequest {
         backup_id: bid,
         scope,
         skip_safety_snapshot,
         restart_after,
     };
-    let bm = mgr.backups();
+    let job_id = crate::backup_service::new_job_id(Some("restore"));
     let queued = minewrap_core::backup::BackupProgress {
-        job_id: format!(
-            "restore-queued-{}",
-            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-        ),
+        job_id: job_id.clone(),
         instance_id: id.clone(),
         status: minewrap_core::backup::BackupStatus::Restoring,
+        job_kind: "restore".to_string(),
+        trigger: None,
+        mode: None,
         bytes_processed: 0,
         bytes_total_est: 0,
         files_processed: 0,
@@ -1084,9 +1190,12 @@ async fn restore_backup(
         finished_at: None,
         error: None,
     };
+    if let Err(e) = bm.try_queue_job(queued.clone()) {
+        return (StatusCode::CONFLICT, Json(json!({"detail": e}))).into_response();
+    }
 
     tokio::spawn(async move {
-        let _ = bm.restore_backup(&id, req).await;
+        let _ = bm.restore_backup(&id, req, Some(job_id)).await;
     });
 
     (StatusCode::ACCEPTED, Json(queued)).into_response()
@@ -1148,6 +1257,9 @@ async fn download_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
     if mgr.config_of(&id).is_none() {
         return (
             StatusCode::NOT_FOUND,
@@ -1162,9 +1274,25 @@ async fn download_backup(
             return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
         }
     };
-    let archive_path = bm
-        .instance_backup_dir(&id)
-        .join(&manifest.record.archive_filename);
+    if matches!(
+        manifest.record.engine,
+        minewrap_core::config::BackupEngine::Restic | minewrap_core::config::BackupEngine::Kopia
+    ) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": format!("download is not supported for {:?} snapshots", manifest.record.engine)})),
+        )
+            .into_response();
+    }
+    let archive_path = match minewrap_core::backup::manifest::resolve_archive_path(
+        &bm.instance_backup_dir(&id),
+        &manifest.record.archive_filename,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": e}))).into_response();
+        }
+    };
     let file = match tokio::fs::File::open(&archive_path).await {
         Ok(f) => f,
         Err(e) => {
@@ -1202,13 +1330,16 @@ async fn verify_backup(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
-    if mgr.config_of(&id).is_none() {
+    if let Err(e) = validate_bid(&bid) {
+        return e;
+    }
+    let Some(cfg) = mgr.config_of(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("unknown instance: {id}")})),
         )
             .into_response();
-    }
+    };
     let bm = mgr.backups();
     let manifest = match bm.get_manifest(&id, &bid) {
         Ok(m) => m,
@@ -1216,28 +1347,76 @@ async fn verify_backup(
             return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
         }
     };
-    let archive_path = bm
-        .instance_backup_dir(&id)
-        .join(&manifest.record.archive_filename);
-    let expected = manifest.record.sha256.clone();
     let engine = manifest.record.engine;
-    let res = tokio::task::spawn_blocking(move || {
-        minewrap_core::backup::archive::verify_archive_sha256(&archive_path, &expected)?;
-        minewrap_core::backup::archive::verify_archive_stream(&archive_path, engine)
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => Json(json!({"ok": true, "sha256": manifest.record.sha256})).into_response(),
-        Ok(Err(e)) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"ok": false, "detail": e})))
-                .into_response()
+    let verify_result: Result<(), Response> = if matches!(
+        engine,
+        minewrap_core::config::BackupEngine::Restic | minewrap_core::config::BackupEngine::Kopia
+    ) {
+        let Some(ext) = cfg.backup.external.as_ref() else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"ok": false, "detail": format!("backup.external must be configured to verify {:?} snapshot", engine)})),
+            )
+                .into_response();
+        };
+        crate::backup_engines::verify_external_snapshot(engine, ext, &manifest.record.sha256)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"ok": false, "detail": e})),
+                )
+                    .into_response()
+            })
+    } else {
+        let archive_path = match minewrap_core::backup::manifest::resolve_archive_path(
+            &bm.instance_backup_dir(&id),
+            &manifest.record.archive_filename,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"ok": false, "detail": e})),
+                )
+                    .into_response();
+            }
+        };
+        let expected = manifest.record.sha256.clone();
+        match tokio::task::spawn_blocking(move || {
+            minewrap_core::backup::archive::verify_archive_sha256(&archive_path, &expected)?;
+            minewrap_core::backup::archive::verify_archive_stream(&archive_path, engine)
+        })
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"ok": false, "detail": e})),
+            )
+                .into_response()),
+            Err(e) => Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("verify panicked: {e}")})),
+            )
+                .into_response()),
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": format!("verify panicked: {e}")})),
-        )
-            .into_response(),
+    };
+
+    if let Err(resp) = verify_result {
+        return resp;
     }
+
+    if let Err(e) = bm.mark_verified(&id, &bid, true).await {
+        return backup_op_error_response(e);
+    }
+
+    Json(json!({
+        "ok": true,
+        "sha256": manifest.record.sha256,
+        "verified": true,
+    }))
+    .into_response()
 }
 
 // --- WebSocket handlers (lives here to keep routing together; impl in ws.rs) ---

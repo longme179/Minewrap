@@ -498,9 +498,19 @@ fn restic_and_kopia_command_builders_and_json_parsers() {
         "deadbeef",
         std::path::Path::new("/srv/mc"),
         &RestoreScope::SelectedPaths(vec!["world".to_string()]),
+        &["world".to_string()],
     );
     assert!(restore_args.contains(&"--include".to_string()));
     assert!(restore_args.contains(&"world".to_string()));
+
+    let world_restore_args = build_restic_restore_args(
+        "/repo/mc",
+        "deadbeef",
+        std::path::Path::new("/srv/mc"),
+        &RestoreScope::WorldOnly,
+        &["world".to_string(), "world_nether".to_string()],
+    );
+    assert!(world_restore_args.contains(&"world_nether".to_string()));
 
     let forget_args = build_restic_forget_args("/repo/mc", &RetentionConfig::default());
     assert!(forget_args.contains(&"--keep-last".to_string()));
@@ -515,6 +525,7 @@ fn restic_and_kopia_command_builders_and_json_parsers() {
     assert_eq!(parsed_restic.data_added_bytes, 4096);
 
     let kopia_args = build_kopia_backup_args(
+        Some("/etc/kopia/repo.config"),
         std::path::Path::new("/srv/mc"),
         Some("nightly"),
         &["--parallel=4".to_string()],
@@ -526,12 +537,29 @@ fn restic_and_kopia_command_builders_and_json_parsers() {
             "create",
             "/srv/mc",
             "--json",
+            "--config-file=/etc/kopia/repo.config",
             "--tags=minewrap:nightly",
             "--parallel=4"
         ]
     );
-    let kopia_restore = build_kopia_restore_args("k123", std::path::Path::new("/srv/mc"));
-    assert_eq!(kopia_restore, vec!["snapshot", "restore", "k123", "/srv/mc"]);
+    let kopia_restore = build_kopia_restore_args(
+        Some("/etc/kopia/repo.config"),
+        "k123",
+        std::path::Path::new("/srv/mc"),
+        &RestoreScope::Full,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        kopia_restore,
+        vec![vec![
+            "snapshot",
+            "restore",
+            "k123",
+            "/srv/mc",
+            "--config-file=/etc/kopia/repo.config"
+        ]]
+    );
 
     let kopia_json = r#"{"id":"k-snap-9","stats":{"totalSize":2048,"fileCount":12,"totalFileSize":512}}"#;
     let parsed_kopia = parse_kopia_snapshot_json(kopia_json).unwrap();
@@ -727,6 +755,257 @@ async fn backup_rest_api_and_events_ws_end_to_end() {
         .await
         .unwrap();
     assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn health_capabilities_validation_conflict_verify_config_and_selected_restore() {
+    let root = unique_dir("hardening");
+    let data_dir = root.join("data");
+    let backup_dir = root.join("backups");
+    let work_dir = root.join("srv1");
+    std::fs::create_dir_all(work_dir.join("world/playerdata")).unwrap();
+    std::fs::create_dir_all(work_dir.join("world/region")).unwrap();
+    std::fs::write(work_dir.join("world/level.dat"), b"original-level").unwrap();
+    std::fs::write(work_dir.join("world/playerdata/p1.dat"), b"original-p1").unwrap();
+    std::fs::write(work_dir.join("world/region/r.0.0.mca"), b"keep-region").unwrap();
+
+    let cfg_path = root.join("minewrap.toml");
+    let cfg_path_str = cfg_path.to_string_lossy().to_string();
+    let cfg = make_daemon_cfg(&data_dir, &backup_dir, "srv1", &work_dir, "/bin/sh");
+    cfg.save_to(&cfg_path_str).unwrap();
+
+    let bus = Arc::new(EventBus::new());
+    let mgr = Arc::new(InstanceManager::load(
+        cfg,
+        bus,
+        Some(cfg_path_str),
+    ));
+    let token = "test-hardening-token";
+    let app = create_router(Arc::clone(&mgr), TokenAuth::new(token.to_string()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. /health returns capabilities including backups & java_wrapper
+    let health: serde_json::Value = http
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let caps = health["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c.as_str() == Some("backups")));
+    assert!(caps.iter().any(|c| c.as_str() == Some("java_wrapper")));
+
+    // 2. GET /config includes "backup" and PUT /config round-trips backup changes
+    let cfg_get: serde_json::Value = http
+        .get(format!("http://{addr}/api/v1/instances/srv1/config"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_get["backup"]["enabled"].as_bool(), Some(true));
+    assert_eq!(cfg_get["backup"]["mode"].as_str(), Some("world"));
+
+    let mut updated_backup = cfg_get["backup"].clone();
+    updated_backup["mode"] = serde_json::json!("full");
+    let put_resp = http
+        .put(format!("http://{addr}/api/v1/instances/srv1/config"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"backup": updated_backup}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+
+    let cfg_get2: serde_json::Value = http
+        .get(format!("http://{addr}/api/v1/instances/srv1/config"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_get2["backup"]["mode"].as_str(), Some("full"));
+
+    // 3. 422 validation checks: invalid backup_id, invalid trigger mode/engine, invalid restore scope/empty target_paths
+    let bad_bid = http
+        .get(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/..%2Fevil"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_bid.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_mode = http
+        .post(format!("http://{addr}/api/v1/instances/srv1/backups"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"mode": "bogus_mode"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_engine = http
+        .post(format!("http://{addr}/api/v1/instances/srv1/backups"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"engine": "bogus_engine"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_engine.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let bad_scope = http
+        .post(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/valid-id/restore"
+        ))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"scope": "unknown_scope"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bad_scope.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let empty_paths = http
+        .post(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/valid-id/restore"
+        ))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"scope": "selected_paths", "target_paths": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_paths.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // 4. Create a backup directly (with verify_after_write = false in manifest) and test POST .../verify persisting verified = true
+    let bm = mgr.backups();
+    let rec = bm
+        .run_backup(
+            "srv1",
+            TriggerOptions {
+                trigger: Some(BackupTrigger::Manual),
+                mode: Some(BackupMode::World),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Flip verified to false on disk to prove POST .../verify persists verified = true.
+    let inst_bdir = bm.instance_backup_dir("srv1");
+    let mut m = minewrap_core::backup::manifest::read_manifest(&inst_bdir, &rec.id).unwrap();
+    m.record.verified = false;
+    minewrap_core::backup::manifest::write_manifest(&inst_bdir, &m).unwrap();
+    minewrap_core::backup::manifest::upsert_record(&inst_bdir, &m.record).unwrap();
+
+    let verify_resp = http
+        .post(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/{}/verify",
+            rec.id
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verify_resp.status(), reqwest::StatusCode::OK);
+    let verify_json: serde_json::Value = verify_resp.json().await.unwrap();
+    assert_eq!(verify_json["verified"].as_bool(), Some(true));
+
+    let m_after = minewrap_core::backup::manifest::read_manifest(&inst_bdir, &rec.id).unwrap();
+    assert!(m_after.record.verified);
+
+    // 5. 409 Conflict when an active job is already queued
+    let active_progress = minewrap_core::backup::BackupProgress {
+        job_id: "active-lock-test".to_string(),
+        instance_id: "srv1".to_string(),
+        status: minewrap_core::backup::BackupStatus::Archiving,
+        job_kind: "backup".to_string(),
+        trigger: Some(BackupTrigger::Manual),
+        mode: Some(BackupMode::World),
+        bytes_processed: 0,
+        bytes_total_est: 0,
+        files_processed: 0,
+        files_total_est: 0,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        error: None,
+    };
+    bm.try_queue_job(active_progress).unwrap();
+    let conflict_resp = http
+        .post(format!("http://{addr}/api/v1/instances/srv1/backups"))
+        .bearer_auth(token)
+        .json(&serde_json::json!({"mode": "world"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Clear active job via a Failed/Completed state? Or test restore after clearing via direct new BackupManager?
+    // Actually we can just complete/clear or use a fresh BackupManager? No, `bm` is on `mgr`.
+    // Wait: we can call `restore_backup` on `bm` directly or let's mutate `work_dir` and test `SelectedPaths` restore via `bm.restore_backup` (which overwrites `active_jobs`? No, `restore_backup` runs `set_progress(Restoring)` then `Completed`, clearing `active_jobs`!).
+    std::fs::write(work_dir.join("world/playerdata/p1.dat"), b"modified-p1").unwrap();
+    std::fs::write(work_dir.join("world/region/r.0.0.mca"), b"keep-region-live").unwrap();
+
+    bm.restore_backup(
+        "srv1",
+        minewrap_core::backup::RestoreRequest {
+            backup_id: rec.id.clone(),
+            scope: RestoreScope::SelectedPaths(vec!["world/playerdata/p1.dat".to_string()]),
+            skip_safety_snapshot: true,
+            restart_after: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Non-destructive SelectedPaths restore: p1.dat restored, sibling region file untouched!
+    assert_eq!(
+        std::fs::read(work_dir.join("world/playerdata/p1.dat")).unwrap(),
+        b"original-p1"
+    );
+    assert_eq!(
+        std::fs::read(work_dir.join("world/region/r.0.0.mca")).unwrap(),
+        b"keep-region-live"
+    );
+
+    // Also verify rclone_target omits leading '/' when remote_path is empty
+    assert_eq!(
+        minewrapd::backup_remotes::rclone_target("gdrive", "", "a.tar.zst"),
+        "gdrive:a.tar.zst"
+    );
+    assert_eq!(
+        minewrapd::backup_remotes::rclone_target("gdrive", "/mc/backups/", "a.tar.zst"),
+        "gdrive:mc/backups/a.tar.zst"
+    );
+    assert!(!minewrapd::backup_service::is_save_done_line(
+        "Saved chunks for dimension minecraft:overworld",
+        None
+    ));
 
     server.abort();
     let _ = std::fs::remove_dir_all(&root);

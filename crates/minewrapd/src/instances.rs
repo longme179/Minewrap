@@ -236,6 +236,7 @@ impl InstanceManager {
             "restart": serde_json::to_value(&cfg.restart).unwrap_or(serde_json::json!({})),
             "rcon": serde_json::to_value(&cfg.rcon).unwrap_or(serde_json::Value::Null),
             "discord": serde_json::to_value(&cfg.discord).unwrap_or(serde_json::json!({})),
+            "backup": serde_json::to_value(&cfg.backup).unwrap_or(serde_json::json!({})),
         });
         for (k, v) in patch.as_object().cloned().unwrap_or_default() {
             doc[&k] = v;

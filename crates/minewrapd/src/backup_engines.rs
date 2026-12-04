@@ -61,6 +61,7 @@ pub fn build_restic_restore_args(
     snapshot_id: &str,
     target_dir: &Path,
     scope: &RestoreScope,
+    world_names: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         "-r".to_string(),
@@ -70,10 +71,24 @@ pub fn build_restic_restore_args(
         "--target".to_string(),
         target_dir.to_string_lossy().to_string(),
     ];
-    if let RestoreScope::SelectedPaths(paths) = scope {
-        for p in paths {
-            args.push("--include".to_string());
-            args.push(p.clone());
+    match scope {
+        RestoreScope::Full => {}
+        RestoreScope::WorldOnly => {
+            if world_names.is_empty() {
+                args.push("--include".to_string());
+                args.push("world".to_string());
+            } else {
+                for w in world_names {
+                    args.push("--include".to_string());
+                    args.push(w.clone());
+                }
+            }
+        }
+        RestoreScope::SelectedPaths(paths) => {
+            for p in paths {
+                args.push("--include".to_string());
+                args.push(p.clone());
+            }
         }
     }
     args
@@ -96,8 +111,18 @@ pub fn build_restic_forget_args(repo: &str, retention: &RetentionConfig) -> Vec<
     ]
 }
 
+fn kopia_config_flag(repo: &str, extra_args: &[String]) -> Option<String> {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() || extra_args.iter().any(|a| a.starts_with("--config-file")) {
+        None
+    } else {
+        Some(format!("--config-file={trimmed}"))
+    }
+}
+
 /// Build structured CLI arguments for `kopia snapshot create --json`.
 pub fn build_kopia_backup_args(
+    repo: Option<&str>,
     source_dir: &Path,
     tag: Option<&str>,
     extra_args: &[String],
@@ -108,6 +133,9 @@ pub fn build_kopia_backup_args(
         source_dir.to_string_lossy().to_string(),
         "--json".to_string(),
     ];
+    if let Some(flag) = repo.and_then(|r| kopia_config_flag(r, extra_args)) {
+        args.push(flag);
+    }
     if let Some(t) = tag {
         args.push(format!("--tags=minewrap:{t}"));
     }
@@ -117,14 +145,74 @@ pub fn build_kopia_backup_args(
     args
 }
 
-/// Build structured CLI arguments for `kopia snapshot restore`.
-pub fn build_kopia_restore_args(snapshot_id: &str, target_dir: &Path) -> Vec<String> {
-    vec![
-        "snapshot".to_string(),
-        "restore".to_string(),
-        snapshot_id.to_string(),
-        target_dir.to_string_lossy().to_string(),
-    ]
+/// Build structured CLI arguments for `kopia snapshot restore` (one command per target path).
+pub fn build_kopia_restore_args(
+    repo: Option<&str>,
+    snapshot_id: &str,
+    target_dir: &Path,
+    scope: &RestoreScope,
+    world_names: &[String],
+    extra_args: &[String],
+) -> Vec<Vec<String>> {
+    let cfg_flag = repo.and_then(|r| kopia_config_flag(r, extra_args));
+    let push_cfg = |args: &mut Vec<String>| {
+        if let Some(f) = &cfg_flag {
+            args.push(f.clone());
+        }
+    };
+    match scope {
+        RestoreScope::Full => {
+            let mut args = vec![
+                "snapshot".to_string(),
+                "restore".to_string(),
+                snapshot_id.to_string(),
+                target_dir.to_string_lossy().to_string(),
+            ];
+            push_cfg(&mut args);
+            vec![args]
+        }
+        RestoreScope::WorldOnly => {
+            if world_names.is_empty() {
+                let mut args = vec![
+                    "snapshot".to_string(),
+                    "restore".to_string(),
+                    snapshot_id.to_string(),
+                    target_dir.to_string_lossy().to_string(),
+                ];
+                push_cfg(&mut args);
+                vec![args]
+            } else {
+                world_names
+                    .iter()
+                    .map(|w| {
+                        let clean = w.trim_start_matches('/');
+                        let mut args = vec![
+                            "snapshot".to_string(),
+                            "restore".to_string(),
+                            format!("{snapshot_id}/{clean}"),
+                            target_dir.join(clean).to_string_lossy().to_string(),
+                        ];
+                        push_cfg(&mut args);
+                        args
+                    })
+                    .collect()
+            }
+        }
+        RestoreScope::SelectedPaths(paths) => paths
+            .iter()
+            .map(|p| {
+                let clean = p.trim_start_matches('/');
+                let mut args = vec![
+                    "snapshot".to_string(),
+                    "restore".to_string(),
+                    format!("{snapshot_id}/{clean}"),
+                    target_dir.join(clean).to_string_lossy().to_string(),
+                ];
+                push_cfg(&mut args);
+                args
+            })
+            .collect(),
+    }
 }
 
 /// Parse NDJSON output from `restic backup --json`, extracting the `summary` line.
@@ -212,6 +300,7 @@ pub async fn run_external_backup(
     work_dir: &Path,
     files_from_path: Option<&Path>,
     relative_paths: &[String],
+    exclude_globs: &[String],
     backup_id: &str,
     trigger: BackupTrigger,
     mode: BackupMode,
@@ -245,7 +334,44 @@ pub async fn run_external_backup(
             parse_restic_backup_json(&stdout)?
         }
         BackupEngine::Kopia => {
-            let args = build_kopia_backup_args(work_dir, tag.as_deref(), &ext.extra_args);
+            let source_dir = if mode == BackupMode::World && world_names.len() == 1 {
+                work_dir.join(&world_names[0])
+            } else {
+                work_dir.to_path_buf()
+            };
+            if !exclude_globs.is_empty() {
+                let mut pol_args = vec![
+                    "policy".to_string(),
+                    "set".to_string(),
+                    source_dir.to_string_lossy().to_string(),
+                ];
+                if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                    pol_args.push(flag);
+                }
+                for glob in exclude_globs {
+                    pol_args.push(format!("--add-ignore={glob}"));
+                }
+                let pol_out = tokio::process::Command::new("kopia")
+                    .args(&pol_args)
+                    .current_dir(work_dir)
+                    .env("KOPIA_PASSWORD", &password)
+                    .output()
+                    .await
+                    .map_err(|e| format!("spawn kopia policy set: {e}"))?;
+                if !pol_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&pol_out.stderr);
+                    return Err(format!(
+                        "kopia policy set failed ({}): {stderr}",
+                        pol_out.status
+                    ));
+                }
+            }
+            let args = build_kopia_backup_args(
+                Some(&ext.repo),
+                &source_dir,
+                tag.as_deref(),
+                &ext.extra_args,
+            );
             let out = tokio::process::Command::new("kopia")
                 .args(&args)
                 .current_dir(work_dir)
@@ -294,11 +420,18 @@ pub async fn run_external_restore(
     snapshot_id: &str,
     target_dir: &Path,
     scope: &RestoreScope,
+    world_names: &[String],
 ) -> Result<(), String> {
     let password = read_password_env(&ext.password_env)?;
     match engine {
         BackupEngine::Restic => {
-            let args = build_restic_restore_args(&ext.repo, snapshot_id, target_dir, scope);
+            let args = build_restic_restore_args(
+                &ext.repo,
+                snapshot_id,
+                target_dir,
+                scope,
+                world_names,
+            );
             let out = tokio::process::Command::new("restic")
                 .args(&args)
                 .env("RESTIC_PASSWORD", &password)
@@ -312,16 +445,25 @@ pub async fn run_external_restore(
             Ok(())
         }
         BackupEngine::Kopia => {
-            let args = build_kopia_restore_args(snapshot_id, target_dir);
-            let out = tokio::process::Command::new("kopia")
-                .args(&args)
-                .env("KOPIA_PASSWORD", &password)
-                .output()
-                .await
-                .map_err(|e| format!("spawn kopia restore: {e}"))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                return Err(format!("kopia restore failed ({}): {stderr}", out.status));
+            let cmds = build_kopia_restore_args(
+                Some(&ext.repo),
+                snapshot_id,
+                target_dir,
+                scope,
+                world_names,
+                &ext.extra_args,
+            );
+            for args in cmds {
+                let out = tokio::process::Command::new("kopia")
+                    .args(&args)
+                    .env("KOPIA_PASSWORD", &password)
+                    .output()
+                    .await
+                    .map_err(|e| format!("spawn kopia restore: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!("kopia restore failed ({}): {stderr}", out.status));
+                }
             }
             Ok(())
         }
@@ -334,6 +476,7 @@ pub async fn run_external_prune(
     engine: BackupEngine,
     ext: &ExternalEngineConfig,
     retention: &RetentionConfig,
+    work_dir: &Path,
 ) -> Result<(), String> {
     let password = read_password_env(&ext.password_env)?;
     match engine {
@@ -352,10 +495,10 @@ pub async fn run_external_prune(
             Ok(())
         }
         BackupEngine::Kopia => {
-            let args = vec![
+            let mut args = vec![
                 "policy".to_string(),
                 "set".to_string(),
-                "--global".to_string(),
+                work_dir.to_string_lossy().to_string(),
                 "--keep-latest".to_string(),
                 retention.keep_last.to_string(),
                 "--keep-daily".to_string(),
@@ -363,6 +506,9 @@ pub async fn run_external_prune(
                 "--keep-weekly".to_string(),
                 retention.keep_weekly.to_string(),
             ];
+            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                args.push(flag);
+            }
             let out = tokio::process::Command::new("kopia")
                 .args(&args)
                 .env("KOPIA_PASSWORD", &password)
@@ -372,6 +518,137 @@ pub async fn run_external_prune(
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("kopia policy failed ({}): {stderr}", out.status));
+            }
+
+            let mut maint_args = vec![
+                "maintenance".to_string(),
+                "run".to_string(),
+                "--full".to_string(),
+            ];
+            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                maint_args.push(flag);
+            }
+            let maint_out = tokio::process::Command::new("kopia")
+                .args(&maint_args)
+                .env("KOPIA_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn kopia maintenance: {e}"))?;
+            if !maint_out.status.success() {
+                let stderr = String::from_utf8_lossy(&maint_out.stderr);
+                return Err(format!(
+                    "kopia maintenance failed ({}): {stderr}",
+                    maint_out.status
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("{other:?} is not an external snapshot engine")),
+    }
+}
+
+/// Verify an external snapshot/repository (`restic check` / `kopia snapshot verify`).
+pub async fn verify_external_snapshot(
+    engine: BackupEngine,
+    ext: &ExternalEngineConfig,
+    snapshot_id: &str,
+) -> Result<(), String> {
+    let password = read_password_env(&ext.password_env)?;
+    match engine {
+        BackupEngine::Restic => {
+            let args = vec![
+                "-r".to_string(),
+                ext.repo.clone(),
+                "check".to_string(),
+            ];
+            let out = tokio::process::Command::new("restic")
+                .args(&args)
+                .env("RESTIC_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn restic check: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("restic check failed ({}): {stderr}", out.status));
+            }
+            Ok(())
+        }
+        BackupEngine::Kopia => {
+            let mut args = vec![
+                "snapshot".to_string(),
+                "verify".to_string(),
+                format!("--snapshot-id={snapshot_id}"),
+            ];
+            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                args.push(flag);
+            }
+            let out = tokio::process::Command::new("kopia")
+                .args(&args)
+                .env("KOPIA_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn kopia verify: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("kopia verify failed ({}): {stderr}", out.status));
+            }
+            Ok(())
+        }
+        other => Err(format!("{other:?} is not an external snapshot engine")),
+    }
+}
+
+/// Delete an individual external snapshot (`restic forget <id> --prune` / `kopia snapshot delete`).
+pub async fn delete_external_snapshot(
+    engine: BackupEngine,
+    ext: &ExternalEngineConfig,
+    snapshot_id: &str,
+    _work_dir: &Path,
+) -> Result<(), String> {
+    let password = read_password_env(&ext.password_env)?;
+    match engine {
+        BackupEngine::Restic => {
+            let args = vec![
+                "-r".to_string(),
+                ext.repo.clone(),
+                "forget".to_string(),
+                snapshot_id.to_string(),
+                "--prune".to_string(),
+            ];
+            let out = tokio::process::Command::new("restic")
+                .args(&args)
+                .env("RESTIC_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn restic forget: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("restic forget failed ({}): {stderr}", out.status));
+            }
+            Ok(())
+        }
+        BackupEngine::Kopia => {
+            let mut args = vec![
+                "snapshot".to_string(),
+                "delete".to_string(),
+                snapshot_id.to_string(),
+                "--delete".to_string(),
+            ];
+            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                args.push(flag);
+            }
+            let out = tokio::process::Command::new("kopia")
+                .args(&args)
+                .env("KOPIA_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn kopia snapshot delete: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "kopia snapshot delete failed ({}): {stderr}",
+                    out.status
+                ));
             }
             Ok(())
         }

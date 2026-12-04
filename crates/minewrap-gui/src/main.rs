@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use minewrap_remote::types::{
-    BackupProgressDto, BackupRecordDto, InstanceSummaryDto, LogLineDto,
+    BackupProgressDto, BackupRecordDto, HealthResponse, InstanceSummaryDto, LogLineDto,
 };
 use minewrap_gui::config_view::{
     DiscordForm, RAM_MIN_MB, SettingsForm, WizardForm, config_save_error_text,
@@ -98,10 +98,12 @@ struct State {
     mods_filter: String,
     /// Cached backup records for the selected instance.
     backups: Vec<BackupRecordDto>,
-    /// Backup id when a manifest fetch was triggered by "Verify".
-    backup_verify_target: Option<String>,
+    /// Instance captured when opening a backup confirmation dialog (delete/prune).
+    confirm_instance: Option<String>,
     /// Whether deleting the pending backup requires `?force=true` (pinned).
     backup_delete_force: bool,
+    /// Latest `/health` result per node id (`daemon_version` + `capabilities`).
+    node_health: HashMap<String, Result<HealthResponse, String>>,
     /// Console substring filter (v1.9.3 parity): when non-empty, the
     /// visible model holds only matching ring lines.
     console_filter: String,
@@ -140,6 +142,8 @@ impl State {
         ui.set_sel_hi(-1);
         ui.set_stick(true);
         self.refresh_header(ui);
+        update_daemon_status_bar(ui, self);
+        update_backups_daemon_support(ui, self);
         // The panel matching the current tab shows the selected instance:
         // (re)load its data; other panels drop their dirty state.
         match ui.get_settings_tab() {
@@ -175,6 +179,8 @@ impl State {
     fn pick_node(&mut self, ui: &App, id: &str) {
         self.selected_node = Some(id.to_string());
         ui.set_selected_node(id.into());
+        update_daemon_status_bar(ui, self);
+        update_backups_daemon_support(ui, self);
         if self.selected.is_none() {
             let first_id = self
                 .instances_by_node
@@ -399,6 +405,17 @@ impl State {
         self.line_model.set_vec(rows);
     }
 
+    /// Lazily initialize the OS clipboard and write `text` to it.
+    fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let Some(cb) = self.clipboard.as_mut() else {
+            return Err("clipboard unavailable".into());
+        };
+        cb.set_text(text.to_string()).map_err(|e| e.to_string())
+    }
+
     fn copy(&mut self, lo: i32, hi: i32) {
         use slint::Model;
         let n = self.line_model.row_count() as i32;
@@ -411,17 +428,14 @@ impl State {
             .map(|l| format!("{} [{}] {}", l.ts, l.tag, l.msg))
             .collect::<Vec<_>>()
             .join("\n");
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
         let preview: String = text.chars().take(60).collect();
-        match self.clipboard.as_mut().map(|c| c.set_text(text.clone())) {
-            Some(Ok(())) => eprintln!(
+        match self.set_clipboard_text(&text) {
+            Ok(()) => eprintln!(
                 "COPY ok lines={} chars={} first={preview}",
                 hi - lo + 1,
                 text.len()
             ),
-            other => eprintln!("COPY FAILED {:?}", other.map(|r| r.err())),
+            Err(e) => eprintln!("COPY FAILED {e}"),
         }
     }
 }
@@ -589,19 +603,68 @@ fn load_notifications(ui: &App, state: &mut State, node_id: &str, id: &str) {
         .ok();
 }
 
+fn update_daemon_status_bar(ui: &App, state: &State) {
+    let active_node = state.selected_node.as_deref().unwrap_or(LOCAL_NODE_ID);
+    match state.node_health.get(active_node) {
+        Some(Ok(health)) => {
+            ui.set_daemon_ok(true);
+            let outdated = daemon::daemon_is_outdated(&health.daemon_version);
+            ui.set_daemon_outdated(outdated);
+            let ver = if health.daemon_version.is_empty() {
+                "?"
+            } else {
+                health.daemon_version.as_str()
+            };
+            if outdated {
+                ui.set_daemon_info(
+                    format!("daemon {ver} (outdated · GUI {})", daemon::GUI_VERSION).into(),
+                );
+            } else {
+                ui.set_daemon_info(format!("daemon {ver} · api {}", health.api_version).into());
+            }
+        }
+        Some(Err(_)) | None => {
+            ui.set_daemon_ok(false);
+            ui.set_daemon_outdated(false);
+            ui.set_daemon_info("daemon offline".into());
+        }
+    }
+}
+
+fn update_backups_daemon_support(ui: &App, state: &State) {
+    let node_id = state.selected_node.as_deref().unwrap_or(LOCAL_NODE_ID);
+    ui.set_backups_node_is_local(node_id == LOCAL_NODE_ID);
+    match state.node_health.get(node_id) {
+        Some(Ok(health)) => {
+            ui.set_backups_daemon_supported(daemon::daemon_supports_backups(health));
+            ui.set_backups_daemon_version(health.daemon_version.clone().into());
+        }
+        Some(Err(_)) | None => {
+            ui.set_backups_daemon_supported(true);
+            ui.set_backups_daemon_version("".into());
+        }
+    }
+}
+
 /// Load `GET …/backups` for `id` on `node_id` into the Backups panel.
 fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
     state.backups.clear();
-    state.backup_verify_target = None;
     ui.set_backups(ModelRc::new(VecModel::from(Vec::<BackupRow>::new())));
     ui.set_backups_selected_id("".into());
     ui.set_backups_summary("".into());
     ui.set_backups_status("".into());
     ui.set_backups_error("".into());
-    ui.set_backups_loading(true);
     ui.set_backup_manifest_open(false);
     ui.set_backup_restore_open(false);
     clear_backup_progress(ui);
+    update_backups_daemon_support(ui, state);
+    if let Some(Ok(health)) = state.node_health.get(node_id)
+        && !daemon::daemon_supports_backups(health)
+    {
+        ui.set_backups_loading(false);
+        return;
+    }
+    ui.set_backups_loading(true);
     state
         .cmd_tx
         .send(Cmd::ListBackups(node_id.to_string(), id.to_string()))
@@ -1165,8 +1228,9 @@ fn main() -> Result<(), slint::PlatformError> {
         mods: Vec::new(),
         mods_filter: String::new(),
         backups: Vec::new(),
-        backup_verify_target: None,
+        confirm_instance: None,
         backup_delete_force: false,
+        node_health: HashMap::new(),
         console_filter: String::new(),
         cmd_history: Vec::new(),
         cmd_history_index: -1,
@@ -1742,7 +1806,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let node = ui.get_confirm_node().to_string();
                     let force = st.backup_delete_force;
                     st.backup_delete_force = false;
-                    if let Some(instance) = st.selected.clone() {
+                    if let Some(instance) = st.confirm_instance.take() {
                         ui.set_backups_busy(true);
                         ui.set_backups_error("".into());
                         st.cmd_tx
@@ -1754,6 +1818,27 @@ fn main() -> Result<(), slint::PlatformError> {
                             })
                             .ok();
                     }
+                }
+                "prune-backups" => {
+                    let node = ui.get_confirm_node().to_string();
+                    if let Some(instance) = st.confirm_instance.take() {
+                        ui.set_backups_busy(true);
+                        ui.set_backups_error("".into());
+                        ui.set_backups_status("Pruning backups…".into());
+                        st.cmd_tx
+                            .send(Cmd::PruneBackups {
+                                node,
+                                instance,
+                                dry_run: false,
+                            })
+                            .ok();
+                    }
+                }
+                "restart-local-daemon" => {
+                    ui.set_daemon_restarting(true);
+                    ui.set_backups_error("".into());
+                    ui.set_backups_status("Restarting local daemon…".into());
+                    st.cmd_tx.send(Cmd::RestartLocalDaemon).ok();
                 }
                 "discard-settings" => {
                     st.settings_dirty = false;
@@ -1788,6 +1873,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             st.pending_switch = None;
             st.pending_tab = None;
+            st.backup_delete_force = false;
+            st.confirm_instance = None;
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_confirm_open(false);
             }
@@ -1833,12 +1920,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some((node, instance)) = selection(&st) else { return };
             ui.set_backups_busy(true);
             ui.set_backups_error("".into());
-            ui.set_backups_status("Pruning backups…".into());
+            ui.set_backups_status("Checking backups to prune…".into());
             st.cmd_tx
                 .send(Cmd::PruneBackups {
                     node,
                     instance,
-                    dry_run: false,
+                    dry_run: true,
                 })
                 .ok();
         });
@@ -1877,9 +1964,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui_weak.clone();
         ui.on_backup_inspect_manifest(move |backup_id| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
+            let st = state.borrow();
             let Some((node, instance)) = selection(&st) else { return };
-            st.backup_verify_target = None;
             ui.set_backups_selected_id(backup_id.clone());
             ui.set_backup_manifest_open(true);
             ui.set_backup_manifest_loading(true);
@@ -1903,13 +1989,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui_weak.clone();
         ui.on_backup_verify(move |backup_id| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
+            let st = state.borrow();
             let Some((node, instance)) = selection(&st) else { return };
-            st.backup_verify_target = Some(backup_id.to_string());
+            ui.set_backups_busy(true);
             ui.set_backups_error("".into());
-            ui.set_backups_status(format!("Verifying manifest for {backup_id}…").into());
+            ui.set_backups_status(format!("Verifying backup {backup_id}…").into());
             st.cmd_tx
-                .send(Cmd::GetBackupManifest(node, instance, backup_id.to_string()))
+                .send(Cmd::VerifyBackup(node, instance, backup_id.to_string()))
                 .ok();
         });
     }
@@ -1920,13 +2006,23 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let st = state.borrow();
             let Some((node, instance)) = selection(&st) else { return };
+            let id_str = backup_id.to_string();
+            let archive_filename = st
+                .backups
+                .iter()
+                .find(|r| r.id == id_str)
+                .map(|r| r.archive_filename.clone())
+                .unwrap_or_default();
+            ui.set_backups_busy(true);
             ui.set_backups_error("".into());
+            ui.set_backups_status(format!("Downloading {id_str}…").into());
             st.cmd_tx
-                .send(Cmd::GetBackupDownloadUrl(
+                .send(Cmd::DownloadBackup {
                     node,
                     instance,
-                    backup_id.to_string(),
-                ))
+                    backup_id: id_str,
+                    archive_filename,
+                })
                 .ok();
         });
     }
@@ -1937,7 +2033,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let st = state.borrow();
             let id_str = backup_id.to_string();
-            let (ts, sha) = st
+            let (ts, sha, engine) = st
                 .backups
                 .iter()
                 .find(|r| r.id == id_str)
@@ -1945,13 +2041,17 @@ fn main() -> Result<(), slint::PlatformError> {
                     (
                         r.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                         r.sha256.clone(),
+                        r.engine.clone(),
                     )
                 })
-                .unwrap_or_else(|| (String::new(), String::new()));
+                .unwrap_or_else(|| (String::new(), String::new(), "tar_zst".to_string()));
+            let allow_pre_snapshot = engine != "restic" && engine != "kopia";
             ui.set_backup_restore_id(backup_id);
             ui.set_backup_restore_ts(ts.into());
             ui.set_backup_restore_sha256(sha.into());
-            ui.set_backup_restore_pre_snapshot(true);
+            ui.set_backup_restore_engine(engine.into());
+            ui.set_backup_restore_scope("full".into());
+            ui.set_backup_restore_pre_snapshot(allow_pre_snapshot);
             ui.set_backup_restore_restart_after(false);
             ui.set_backup_restore_open(true);
         });
@@ -1959,7 +2059,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui_weak.clone();
-        ui.on_backup_confirm_restore(move |backup_id, pre_snapshot, restart_after| {
+        ui.on_backup_confirm_restore(move |backup_id, scope, pre_snapshot, restart_after| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let st = state.borrow();
             let Some((node, instance)) = selection(&st) else { return };
@@ -1972,6 +2072,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     node,
                     instance,
                     backup_id: backup_id.to_string(),
+                    scope: scope.to_string(),
                     skip_safety_snapshot: !pre_snapshot,
                     restart_after,
                 })
@@ -1992,8 +2093,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_backup_request_delete(move |backup_id, pinned| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
-            let Some((node, _)) = selection(&st) else { return };
+            let Some((node, instance)) = selection(&st) else { return };
             st.backup_delete_force = pinned;
+            st.confirm_instance = Some(instance);
             ui.set_confirm_title("Delete Backup?".into());
             ui.set_confirm_text(
                 if pinned {
@@ -2009,6 +2111,51 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_confirm_id(backup_id);
             ui.set_confirm_node(node.into());
             ui.set_confirm_open(true);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_restart_local_daemon(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let running: Vec<String> = st
+                .instances_by_node
+                .get(LOCAL_NODE_ID)
+                .map(|list| {
+                    list.iter()
+                        .filter(|i| {
+                            let code = instances::state_code(&i.combined_state);
+                            code == instances::ONLINE || code == instances::STARTING
+                        })
+                        .map(|i| format!("• {} ({})", i.name, i.combined_state))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg = if running.is_empty() {
+                "This will send SIGTERM to local minewrapd and respawn the updated daemon. Continue?"
+                    .to_string()
+            } else {
+                format!(
+                    "Restarting minewrapd will gracefully stop these running instances first:\n{}\n\nContinue?",
+                    running.join("\n")
+                )
+            };
+            ui.set_confirm_title("Restart Local Daemon?".into());
+            ui.set_confirm_text(msg.into());
+            ui.set_confirm_action("restart-local-daemon".into());
+            ui.set_confirm_id("".into());
+            ui.set_confirm_node(LOCAL_NODE_ID.into());
+            ui.set_confirm_open(true);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_backup_poll_progress(move || {
+            let st = state.borrow();
+            if let Some((node, instance)) = selection(&st) {
+                st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+            }
         });
     }
 
@@ -2179,24 +2326,38 @@ fn main() -> Result<(), slint::PlatformError> {
                             st.node_model.set_vec(st.nodes.clone());
                         }
                     }
-                    UiMsg::Health(Ok(health)) => {
-                        ui.set_daemon_ok(true);
-                        ui.set_daemon_info(
-                            format!(
-                                "daemon {} · api {}",
-                                if health.daemon_version.is_empty() {
-                                    "?"
-                                } else {
-                                    health.daemon_version.as_str()
-                                },
-                                health.api_version
-                            )
-                            .into(),
-                        );
+                    UiMsg::NodeHealth(node_id, health) => {
+                        let active_node = st
+                            .selected_node
+                            .as_deref()
+                            .unwrap_or(LOCAL_NODE_ID)
+                            .to_string();
+                        st.node_health.insert(node_id.clone(), health);
+                        if node_id == active_node {
+                            update_daemon_status_bar(&ui, &st);
+                            update_backups_daemon_support(&ui, &st);
+                        }
                     }
-                    UiMsg::Health(Err(_)) => {
-                        ui.set_daemon_ok(false);
-                        ui.set_daemon_info("daemon offline".into());
+                    UiMsg::LocalDaemonRestarted(res) => {
+                        ui.set_daemon_restarting(false);
+                        match res {
+                            Ok(()) => {
+                                ui.set_backups_error("".into());
+                                ui.set_backups_status("Local daemon restarted.".into());
+                                if ui.get_settings_tab() == 5
+                                    && let Some((node, instance)) = selection(&st)
+                                    && node == LOCAL_NODE_ID
+                                {
+                                    ui.set_backups_daemon_supported(true);
+                                    load_backups(&ui, &mut st, &node, &instance);
+                                }
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(
+                                    format!("Restart local daemon failed: {e}").into(),
+                                );
+                            }
+                        }
                     }
                     UiMsg::WsState(live) => ui.set_ws_live(live),
                     UiMsg::Lines {
@@ -2474,151 +2635,280 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         st.scan_target = None;
                     }
-                    UiMsg::BackupsFetched(Ok(resp)) => {
+                    UiMsg::BackupsFetched {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
                         ui.set_backups_loading(false);
-                        ui.set_backups_error("".into());
-                        apply_backup_records(&ui, &mut st, resp.records, resp.total_bytes);
-                        if let Some(job) = resp.active_job {
-                            apply_backup_progress(&ui, &job);
-                        } else {
-                            clear_backup_progress(&ui);
+                        match result {
+                            Ok(resp) => {
+                                ui.set_backups_error("".into());
+                                apply_backup_records(&ui, &mut st, resp.records, resp.total_bytes);
+                                if let Some(job) = resp.active_job {
+                                    apply_backup_progress(&ui, &job);
+                                } else {
+                                    clear_backup_progress(&ui);
+                                }
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
                         }
                     }
-                    UiMsg::BackupsFetched(Err(e)) => {
-                        ui.set_backups_loading(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupTriggered(Ok(progress)) => {
-                        ui.set_backup_trigger_tag("".into());
-                        ui.set_backups_status("Backup queued.".into());
-                        apply_backup_progress(&ui, &progress);
-                    }
-                    UiMsg::BackupTriggered(Err(e)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupManifestFetched(Ok(manifest)) => {
-                        let rec = manifest.record;
-                        if st.backup_verify_target.as_deref() == Some(rec.id.as_str()) {
-                            st.backup_verify_target = None;
-                            let state_str = if rec.verified {
-                                "verified"
-                            } else {
-                                "unverified"
-                            };
-                            ui.set_backups_status(
-                                format!(
-                                    "Backup {} ({}) · sha256: {}",
-                                    rec.id,
-                                    state_str,
-                                    short_sha256(&rec.sha256)
-                                )
-                                .into(),
-                            );
-                        } else {
-                            ui.set_backup_manifest_loading(false);
-                            ui.set_backup_manifest_id(rec.id.into());
-                            ui.set_backup_manifest_worlds(rec.world_names.join(", ").into());
-                            ui.set_backup_manifest_sha256(rec.sha256.into());
-                            let remotes = rec
-                                .remote_uploads
-                                .iter()
-                                .map(|u| format!("{}: {}", u.target_name, u.status))
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            ui.set_backup_manifest_remotes(remotes.into());
-                            ui.set_backup_manifest_mod_count(rec.mod_hashes.len() as i32);
-                            let mod_rows: Vec<BackupModHashRow> = rec
-                                .mod_hashes
-                                .into_iter()
-                                .map(|m| BackupModHashRow {
-                                    filename: m.filename.into(),
-                                    sha256_short: short_sha256(&m.sha256).into(),
-                                    size_label: format_size(m.size_bytes).into(),
-                                })
-                                .collect();
-                            ui.set_backup_manifest_mods(ModelRc::new(VecModel::from(mod_rows)));
+                    UiMsg::BackupTriggered {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
+                        match result {
+                            Ok(progress) => {
+                                ui.set_backup_trigger_tag("".into());
+                                ui.set_backups_status("Backup queued.".into());
+                                apply_backup_progress(&ui, &progress);
+                            }
+                            Err(e) => {
+                                ui.set_backups_busy(false);
+                                ui.set_backups_error(e.into());
+                            }
                         }
                     }
-                    UiMsg::BackupManifestFetched(Err(e)) => {
-                        st.backup_verify_target = None;
+                    UiMsg::BackupManifestFetched {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
                         ui.set_backup_manifest_loading(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupPinned(Ok(rec)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_status(
-                            format!(
-                                "Backup {} {}.",
-                                rec.id,
-                                if rec.pinned { "pinned" } else { "unpinned" }
-                            )
-                            .into(),
-                        );
-                        if let Some((node, instance)) = selection(&st) {
-                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+                        match result {
+                            Ok(manifest) => {
+                                let rec = manifest.record;
+                                ui.set_backup_manifest_id(rec.id.into());
+                                ui.set_backup_manifest_worlds(rec.world_names.join(", ").into());
+                                ui.set_backup_manifest_sha256(rec.sha256.into());
+                                let remotes = rec
+                                    .remote_uploads
+                                    .iter()
+                                    .map(|u| format!("{}: {}", u.target_name, u.status))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                ui.set_backup_manifest_remotes(remotes.into());
+                                ui.set_backup_manifest_mod_count(rec.mod_hashes.len() as i32);
+                                let mod_rows: Vec<BackupModHashRow> = rec
+                                    .mod_hashes
+                                    .into_iter()
+                                    .map(|m| BackupModHashRow {
+                                        filename: m.filename.into(),
+                                        sha256_short: short_sha256(&m.sha256).into(),
+                                        size_label: format_size(m.size_bytes).into(),
+                                    })
+                                    .collect();
+                                ui.set_backup_manifest_mods(ModelRc::new(VecModel::from(mod_rows)));
+                            }
+                            Err(e) => {
+                                ui.set_backup_manifest_open(false);
+                                ui.set_backups_selected_id("".into());
+                                ui.set_backups_error(e.into());
+                            }
                         }
                     }
-                    UiMsg::BackupPinned(Err(e)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupDeleted(Ok(id)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_status(format!("Deleted backup {id}.").into());
-                        if ui.get_backup_manifest_id().as_str() == id {
-                            ui.set_backup_manifest_open(false);
+                    UiMsg::BackupPinned {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id.clone(), instance_id.clone()))
+                        {
+                            continue;
                         }
-                        if let Some((node, instance)) = selection(&st) {
-                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
-                        }
-                    }
-                    UiMsg::BackupDeleted(Err(e)) => {
                         ui.set_backups_busy(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupRestoreStarted(Ok(progress)) => {
-                        ui.set_backups_status("Restore started…".into());
-                        apply_backup_progress(&ui, &progress);
-                    }
-                    UiMsg::BackupRestoreStarted(Err(e)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupsPruned(Ok(report)) => {
-                        ui.set_backups_busy(false);
-                        ui.set_backups_status(
-                            format!(
-                                "Pruned {} backup(s), reclaimed {}.",
-                                report.evicted_ids.len(),
-                                format_size(report.reclaimed_bytes)
-                            )
-                            .into(),
-                        );
-                        if let Some((node, instance)) = selection(&st) {
-                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+                        match result {
+                            Ok(rec) => {
+                                ui.set_backups_status(
+                                    format!(
+                                        "Backup {} {}.",
+                                        rec.id,
+                                        if rec.pinned { "pinned" } else { "unpinned" }
+                                    )
+                                    .into(),
+                                );
+                                st.cmd_tx.send(Cmd::ListBackups(node_id, instance_id)).ok();
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
                         }
                     }
-                    UiMsg::BackupsPruned(Err(e)) => {
+                    UiMsg::BackupDeleted {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id.clone(), instance_id.clone()))
+                        {
+                            continue;
+                        }
                         ui.set_backups_busy(false);
-                        ui.set_backups_error(e.into());
-                    }
-                    UiMsg::BackupDownloadUrl(Ok(url)) => {
-                        let copied = st
-                            .clipboard
-                            .as_mut()
-                            .and_then(|cb| cb.set_text(url.clone()).ok())
-                            .is_some();
-                        if copied {
-                            ui.set_backups_status(
-                                format!("Download URL copied: {url}").into(),
-                            );
-                        } else {
-                            ui.set_backups_status(format!("Download URL: {url}").into());
+                        match result {
+                            Ok(id) => {
+                                ui.set_backups_status(format!("Deleted backup {id}.").into());
+                                if ui.get_backup_manifest_id().as_str() == id {
+                                    ui.set_backup_manifest_open(false);
+                                }
+                                st.cmd_tx.send(Cmd::ListBackups(node_id, instance_id)).ok();
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
                         }
                     }
-                    UiMsg::BackupDownloadUrl(Err(e)) => {
-                        ui.set_backups_error(e.into());
+                    UiMsg::BackupRestoreStarted {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
+                        match result {
+                            Ok(progress) => {
+                                ui.set_backups_status("Restore started…".into());
+                                apply_backup_progress(&ui, &progress);
+                            }
+                            Err(e) => {
+                                ui.set_backups_busy(false);
+                                ui.set_backups_error(e.into());
+                            }
+                        }
+                    }
+                    UiMsg::BackupsPruned {
+                        node_id,
+                        instance_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id.clone(), instance_id.clone()))
+                        {
+                            continue;
+                        }
+                        ui.set_backups_busy(false);
+                        match result {
+                            Ok(report) if report.dry_run => {
+                                if report.evicted_ids.is_empty() {
+                                    ui.set_backups_status(
+                                        "No backups match the prune policy.".into(),
+                                    );
+                                } else {
+                                    st.confirm_instance = Some(instance_id);
+                                    ui.set_confirm_title("Prune Backups?".into());
+                                    ui.set_confirm_text(
+                                        format!(
+                                            "This will permanently delete {} backup(s) and reclaim {}. Continue?",
+                                            report.evicted_ids.len(),
+                                            format_size(report.reclaimed_bytes)
+                                        )
+                                        .into(),
+                                    );
+                                    ui.set_confirm_action("prune-backups".into());
+                                    ui.set_confirm_id("".into());
+                                    ui.set_confirm_node(node_id.into());
+                                    ui.set_confirm_open(true);
+                                }
+                            }
+                            Ok(report) => {
+                                ui.set_backups_status(
+                                    format!(
+                                        "Pruned {} backup(s), reclaimed {}.",
+                                        report.evicted_ids.len(),
+                                        format_size(report.reclaimed_bytes)
+                                    )
+                                    .into(),
+                                );
+                                st.cmd_tx.send(Cmd::ListBackups(node_id, instance_id)).ok();
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
+                        }
+                    }
+                    UiMsg::BackupVerified {
+                        node_id,
+                        instance_id,
+                        backup_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
+                        ui.set_backups_busy(false);
+                        match result {
+                            Ok(resp) if resp.ok => {
+                                if let Some(rec) = st.backups.iter_mut().find(|r| r.id == backup_id)
+                                {
+                                    rec.verified = true;
+                                }
+                                let total_bytes: u64 =
+                                    st.backups.iter().map(|r| r.size_bytes).sum();
+                                let updated = st.backups.clone();
+                                apply_backup_records(&ui, &mut st, updated, total_bytes);
+                                let sha_info = resp
+                                    .sha256
+                                    .as_deref()
+                                    .map(short_sha256)
+                                    .unwrap_or_default();
+                                ui.set_backups_status(
+                                    format!(
+                                        "Backup {backup_id} verified (sha256: {sha_info})."
+                                    )
+                                    .into(),
+                                );
+                            }
+                            Ok(resp) => {
+                                let detail = resp
+                                    .detail
+                                    .unwrap_or_else(|| "verification failed".into());
+                                ui.set_backups_error(
+                                    format!("Backup {backup_id}: {detail}").into(),
+                                );
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
+                        }
+                    }
+                    UiMsg::BackupDownloaded {
+                        node_id,
+                        instance_id,
+                        backup_id,
+                        result,
+                    } => {
+                        if selection(&st).as_ref() != Some(&(node_id, instance_id)) {
+                            continue;
+                        }
+                        ui.set_backups_busy(false);
+                        match result {
+                            Ok((path, bytes)) => {
+                                ui.set_backups_status(
+                                    format!(
+                                        "Saved {} ({}) to {}",
+                                        backup_id,
+                                        format_size(bytes),
+                                        path.display()
+                                    )
+                                    .into(),
+                                );
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
+                        }
                     }
                     UiMsg::BackupProgress { node_id, progress } => {
                         if selection(&st).as_ref()

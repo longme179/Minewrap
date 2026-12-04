@@ -66,6 +66,7 @@ pub async fn upload_to_remote(
             remote_dir,
             key_path,
             credentials_env,
+            host_key_fingerprint,
             ..
         } => {
             upload_sftp(
@@ -75,6 +76,7 @@ pub async fn upload_to_remote(
                 remote_dir,
                 key_path.as_deref(),
                 credentials_env.as_deref(),
+                host_key_fingerprint.as_deref(),
                 local_archive,
                 archive_filename,
             )
@@ -173,6 +175,7 @@ pub async fn delete_from_remote(
             remote_dir,
             key_path,
             credentials_env,
+            host_key_fingerprint,
             ..
         } => {
             delete_sftp(
@@ -182,6 +185,7 @@ pub async fn delete_from_remote(
                 remote_dir,
                 key_path.as_deref(),
                 credentials_env.as_deref(),
+                host_key_fingerprint.as_deref(),
                 archive_filename,
             )
             .await
@@ -337,7 +341,12 @@ pub fn s3_endpoint_parts(
         };
         Ok((full_url, host, canonical_uri))
     } else {
-        let host = format!("{bucket}.s3.{region}.amazonaws.com");
+        let effective_region = if region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            region.trim()
+        };
+        let host = format!("{bucket}.s3.{effective_region}.amazonaws.com");
         let canonical_uri = if encoded_key.is_empty() {
             "/".to_string()
         } else {
@@ -448,6 +457,15 @@ pub fn sign_s3_sigv4(
     out
 }
 
+fn effective_s3_region(endpoint: Option<&str>, region: &str) -> String {
+    let trimmed = region.trim();
+    if endpoint.map(str::trim).filter(|s| !s.is_empty()).is_none() && trimmed.is_empty() {
+        "us-east-1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_s3(
     http: &reqwest::Client,
@@ -461,8 +479,9 @@ async fn upload_s3(
     archive_sha256: &str,
 ) -> Result<String, String> {
     let creds = load_s3_credentials(credentials_env)?;
+    let eff_region = effective_s3_region(endpoint, region);
     let key = s3_object_key(prefix, archive_filename);
-    let (url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, &key, region)?;
+    let (url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, &key, &eff_region)?;
 
     let file = tokio::fs::File::open(local_archive)
         .await
@@ -480,13 +499,14 @@ async fn upload_s3(
         &canonical_uri,
         "",
         archive_sha256,
-        region,
+        &eff_region,
         &creds,
         Utc::now(),
     );
 
     let mut req = http
         .put(&url)
+        .timeout(std::time::Duration::from_secs(600))
         .header(reqwest::header::CONTENT_LENGTH, meta.len())
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
     for (k, v) in sig_headers {
@@ -516,19 +536,22 @@ async fn delete_s3(
     archive_filename: &str,
 ) -> Result<(), String> {
     let creds = load_s3_credentials(credentials_env)?;
+    let eff_region = effective_s3_region(endpoint, region);
     let key = s3_object_key(prefix, archive_filename);
-    let (url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, &key, region)?;
+    let (url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, &key, &eff_region)?;
     let sig_headers = sign_s3_sigv4(
         "DELETE",
         &host,
         &canonical_uri,
         "",
         EMPTY_SHA256,
-        region,
+        &eff_region,
         &creds,
         Utc::now(),
     );
-    let mut req = http.delete(&url);
+    let mut req = http
+        .delete(&url)
+        .timeout(std::time::Duration::from_secs(60));
     for (k, v) in sig_headers {
         req = req.header(k, v);
     }
@@ -554,7 +577,8 @@ pub async fn list_s3_objects(
     credentials_env: &str,
 ) -> Result<Vec<String>, String> {
     let creds = load_s3_credentials(credentials_env)?;
-    let (base_url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, "", region)?;
+    let eff_region = effective_s3_region(endpoint, region);
+    let (base_url, host, canonical_uri) = s3_endpoint_parts(endpoint, bucket, "", &eff_region)?;
     let encoded_prefix = uri_encode_component(prefix.trim_start_matches('/'));
     let canonical_query = format!("list-type=2&prefix={encoded_prefix}");
     let url = format!("{base_url}?{canonical_query}");
@@ -564,11 +588,13 @@ pub async fn list_s3_objects(
         &canonical_uri,
         &canonical_query,
         EMPTY_SHA256,
-        region,
+        &eff_region,
         &creds,
         Utc::now(),
     );
-    let mut req = http.get(&url);
+    let mut req = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(60));
     for (k, v) in sig_headers {
         req = req.header(k, v);
     }
@@ -606,7 +632,19 @@ fn extract_s3_keys(xml: &str) -> Vec<String> {
 // SFTP (russh + russh-sftp)
 // ---------------------------------------------------------------------------
 
-struct SftpClientHandler;
+struct SftpClientHandler {
+    expected_fingerprint: Option<String>,
+}
+
+fn normalize_ssh_fingerprint(fp: &str) -> String {
+    let trimmed = fp.trim();
+    trimmed
+        .strip_prefix("SHA256:")
+        .or_else(|| trimmed.strip_prefix("sha256:"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('=')
+        .to_string()
+}
 
 impl russh::client::Handler for SftpClientHandler {
     type Error = russh::Error;
@@ -614,7 +652,7 @@ impl russh::client::Handler for SftpClientHandler {
     #[allow(clippy::type_complexity)]
     fn check_server_key<'life0, 'life1, 'async_trait>(
         &'life0 mut self,
-        _server_public_key: &'life1 russh::keys::key::PublicKey,
+        server_public_key: &'life1 russh::keys::key::PublicKey,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<bool, Self::Error>> + Send + 'async_trait>,
     >
@@ -623,7 +661,14 @@ impl russh::client::Handler for SftpClientHandler {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Ok(true) })
+        let ok = match &self.expected_fingerprint {
+            Some(expected) => {
+                let actual = server_public_key.fingerprint();
+                normalize_ssh_fingerprint(&actual) == normalize_ssh_fingerprint(expected)
+            }
+            None => true,
+        };
+        Box::pin(async move { Ok(ok) })
     }
 }
 
@@ -633,9 +678,16 @@ async fn connect_sftp(
     username: &str,
     key_path: Option<&str>,
     credentials_env: Option<&str>,
+    host_key_fingerprint: Option<&str>,
 ) -> Result<russh_sftp::client::SftpSession, String> {
     let config = Arc::new(russh::client::Config::default());
-    let mut session = russh::client::connect(config, (host, port), SftpClientHandler)
+    let handler = SftpClientHandler {
+        expected_fingerprint: host_key_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    };
+    let mut session = russh::client::connect(config, (host, port), handler)
         .await
         .map_err(|e| format!("SFTP connect {host}:{port}: {e}"))?;
 
@@ -675,6 +727,36 @@ async fn connect_sftp(
     Ok(sftp)
 }
 
+async fn ensure_sftp_dir(
+    sftp: &russh_sftp::client::SftpSession,
+    dir: &str,
+) -> Result<(), String> {
+    let trimmed = dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let is_abs = trimmed.starts_with('/');
+    let mut current = if is_abs {
+        String::from("/")
+    } else {
+        String::new()
+    };
+    for part in trimmed.split('/').filter(|p| !p.is_empty()) {
+        if current.is_empty() || current == "/" {
+            current.push_str(part);
+        } else {
+            current.push('/');
+            current.push_str(part);
+        }
+        if sftp.metadata(&current).await.is_err() {
+            sftp.create_dir(&current)
+                .await
+                .map_err(|e| format!("SFTP create_dir {current}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_sftp(
     host: &str,
@@ -683,13 +765,21 @@ async fn upload_sftp(
     remote_dir: &str,
     key_path: Option<&str>,
     credentials_env: Option<&str>,
+    host_key_fingerprint: Option<&str>,
     local_archive: &Path,
     archive_filename: &str,
 ) -> Result<String, String> {
-    let sftp = connect_sftp(host, port, username, key_path, credentials_env).await?;
+    let sftp = connect_sftp(
+        host,
+        port,
+        username,
+        key_path,
+        credentials_env,
+        host_key_fingerprint,
+    )
+    .await?;
     let dir = remote_dir.trim_end_matches('/');
-    // Best-effort create directory; ignore error if it already exists.
-    let _ = sftp.create_dir(dir).await;
+    ensure_sftp_dir(&sftp, dir).await?;
 
     let remote_final = format!("{dir}/{archive_filename}");
     let remote_partial = format!("{dir}/{archive_filename}.partial");
@@ -730,6 +820,7 @@ async fn upload_sftp(
     Ok(format!("sftp://{username}@{host}:{port}{remote_final}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn delete_sftp(
     host: &str,
     port: u16,
@@ -737,11 +828,25 @@ async fn delete_sftp(
     remote_dir: &str,
     key_path: Option<&str>,
     credentials_env: Option<&str>,
+    host_key_fingerprint: Option<&str>,
     archive_filename: &str,
 ) -> Result<(), String> {
-    let sftp = connect_sftp(host, port, username, key_path, credentials_env).await?;
+    let sftp = connect_sftp(
+        host,
+        port,
+        username,
+        key_path,
+        credentials_env,
+        host_key_fingerprint,
+    )
+    .await?;
     let remote_final = format!("{}/{archive_filename}", remote_dir.trim_end_matches('/'));
-    let _ = sftp.remove_file(&remote_final).await;
+    if let Err(e) = sftp.remove_file(&remote_final).await {
+        let msg = e.to_string().to_lowercase();
+        if !msg.contains("no such file") && !msg.contains("not found") {
+            return Err(format!("SFTP remove {remote_final}: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -760,6 +865,66 @@ fn load_basic_auth(credentials_env: &str) -> Result<(String, Option<String>), St
     }
 }
 
+async fn ensure_webdav_collections(
+    http: &reqwest::Client,
+    base_url: &str,
+    user: &str,
+    pass: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = base_url.trim_end_matches('/');
+    let mkcol = reqwest::Method::from_bytes(b"MKCOL")
+        .map_err(|e| format!("invalid MKCOL method: {e}"))?;
+    let resp = http
+        .request(mkcol.clone(), trimmed)
+        .basic_auth(user, pass)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("WebDAV MKCOL {trimmed}: {e}"))?;
+    let status = resp.status();
+    if status.is_success() || status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            let origin = format!(
+                "{}://{}",
+                parsed.scheme(),
+                parsed.host_str().unwrap_or_default()
+            );
+            let origin = match parsed.port() {
+                Some(p) => format!("{origin}:{p}"),
+                None => origin,
+            };
+            let mut cur = origin;
+            for seg in parsed.path().split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(seg);
+                let r = http
+                    .request(mkcol.clone(), &cur)
+                    .basic_auth(user, pass)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .send()
+                    .await
+                    .map_err(|e| format!("WebDAV MKCOL {cur}: {e}"))?;
+                let st = r.status();
+                if !st.is_success()
+                    && st != reqwest::StatusCode::METHOD_NOT_ALLOWED
+                    && st != reqwest::StatusCode::MOVED_PERMANENTLY
+                    && st != reqwest::StatusCode::FORBIDDEN
+                {
+                    return Err(format!("WebDAV MKCOL {cur} returned {st}"));
+                }
+            }
+            return Ok(());
+        }
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(format!("WebDAV MKCOL {trimmed} returned {status}"));
+    }
+    Ok(())
+}
+
 async fn upload_webdav(
     http: &reqwest::Client,
     base_url: &str,
@@ -768,6 +933,7 @@ async fn upload_webdav(
     archive_filename: &str,
 ) -> Result<String, String> {
     let (user, pass) = load_basic_auth(credentials_env)?;
+    ensure_webdav_collections(http, base_url, &user, pass.as_deref()).await?;
     let url = format!("{}/{archive_filename}", base_url.trim_end_matches('/'));
     let file = tokio::fs::File::open(local_archive)
         .await
@@ -781,6 +947,7 @@ async fn upload_webdav(
     let resp = http
         .put(&url)
         .basic_auth(user, pass)
+        .timeout(std::time::Duration::from_secs(600))
         .header(reqwest::header::CONTENT_LENGTH, meta.len())
         .body(body)
         .send()
@@ -820,6 +987,15 @@ async fn delete_webdav(
 // Rclone (structured Command::new("rclone"), no shell)
 // ---------------------------------------------------------------------------
 
+pub fn rclone_target(remote_name: &str, remote_path: &str, archive_filename: &str) -> String {
+    let clean = remote_path.trim_matches('/');
+    if clean.is_empty() {
+        format!("{remote_name}:{archive_filename}")
+    } else {
+        format!("{remote_name}:{clean}/{archive_filename}")
+    }
+}
+
 async fn upload_rclone(
     remote_name: &str,
     remote_path: &str,
@@ -827,10 +1003,7 @@ async fn upload_rclone(
     local_archive: &Path,
     archive_filename: &str,
 ) -> Result<String, String> {
-    let dest = format!(
-        "{remote_name}:{}/{archive_filename}",
-        remote_path.trim_end_matches('/')
-    );
+    let dest = rclone_target(remote_name, remote_path, archive_filename);
     let mut cmd = tokio::process::Command::new("rclone");
     cmd.arg("copyto").arg(local_archive).arg(&dest);
     for flag in extra_flags {
@@ -853,10 +1026,7 @@ async fn delete_rclone(
     extra_flags: &[String],
     archive_filename: &str,
 ) -> Result<(), String> {
-    let target = format!(
-        "{remote_name}:{}/{archive_filename}",
-        remote_path.trim_end_matches('/')
-    );
+    let target = rclone_target(remote_name, remote_path, archive_filename);
     let mut cmd = tokio::process::Command::new("rclone");
     cmd.arg("deletefile").arg(&target);
     for flag in extra_flags {

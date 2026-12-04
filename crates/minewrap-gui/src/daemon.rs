@@ -8,7 +8,43 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use minewrap_remote::RemoteClient;
-use minewrap_remote::types::{LocalSettings, load_local_settings};
+use minewrap_remote::types::{HealthResponse, LocalSettings, load_local_settings};
+
+/// GUI crate version used to detect outdated daemons.
+pub const GUI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Minimum daemon semver that supports the `/backups*` endpoints.
+pub const MIN_BACKUP_DAEMON: (u64, u64, u64) = (1, 12, 0);
+
+/// Parse a semver string (`"1.12.1"`, `"v1.10.0"`, `"1.12.0-rc1+build"`) into `(major, minor, patch)`.
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `true` when `daemon_version` parses cleanly and is strictly older than `GUI_VERSION`.
+pub fn daemon_is_outdated(daemon_version: &str) -> bool {
+    match (parse_semver(daemon_version), parse_semver(GUI_VERSION)) {
+        (Some(dv), Some(gv)) => dv < gv,
+        _ => false,
+    }
+}
+
+/// Returns `true` when the daemon advertises the `"backups"` capability or reports `>= 1.12.0`.
+pub fn daemon_supports_backups(health: &HealthResponse) -> bool {
+    if health.capabilities.iter().any(|c| c == "backups") {
+        return true;
+    }
+    parse_semver(&health.daemon_version).is_some_and(|v| v >= MIN_BACKUP_DAEMON)
+}
 
 /// Where the local daemon listens and which token unlocks it.
 pub struct LocalDaemon {
@@ -103,6 +139,7 @@ pub enum Startup {
 }
 
 /// Probe `/health`; spawn the daemon detached if down, then wait <= 10 s.
+/// Never auto-kills an already-running daemon.
 pub fn ensure_daemon(
     rt: &tokio::runtime::Runtime,
     config_path: &Path,
@@ -112,28 +149,38 @@ pub fn ensure_daemon(
     if probe(rt, &base, &settings.data_dir) {
         return Startup::AlreadyRunning;
     }
+    if let Err(msg) = spawn_daemon_detached(config_path, settings) {
+        return Startup::Unavailable(msg);
+    }
+    // The fresh daemon may (re)generate the token, so re-read it per poll.
+    for _ in 0..40 {
+        if probe(rt, &base, &settings.data_dir) {
+            return Startup::Spawned;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Startup::Unavailable("daemon did not become healthy within 10 s".into())
+}
+
+fn spawn_daemon_detached(config_path: &Path, settings: &LocalSettings) -> Result<(), String> {
     let Some(binary) = find_daemon_binary() else {
-        return Startup::Unavailable(
+        return Err(
             "minewrapd not found next to the GUI or on PATH (set MINEWRAPD_BIN)".into(),
         );
     };
     let data_dir = Path::new(&settings.data_dir);
     if let Err(e) = std::fs::create_dir_all(data_dir) {
-        return Startup::Unavailable(format!("data dir: {e}"));
+        return Err(format!("data dir: {e}"));
     }
     let log_path = data_dir.join("daemon.log");
-    let stdout = match std::fs::OpenOptions::new()
+    let stdout = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
-    {
-        Ok(f) => f,
-        Err(e) => return Startup::Unavailable(format!("open {}: {e}", log_path.display())),
-    };
-    let stderr = match stdout.try_clone() {
-        Ok(f) => f,
-        Err(e) => return Startup::Unavailable(format!("clone log handle: {e}")),
-    };
+        .map_err(|e| format!("open {}: {e}", log_path.display()))?;
+    let stderr = stdout
+        .try_clone()
+        .map_err(|e| format!("clone log handle: {e}"))?;
     let mut command = Command::new(&binary);
     command
         .env("MINEWRAP_CONFIG", config_path)
@@ -145,31 +192,138 @@ pub fn ensure_daemon(
         use std::os::unix::process::CommandExt;
         command.process_group(0); // setsid: outlive the GUI (closing it stops nothing)
     }
-    if let Err(e) = command.spawn() {
-        return Startup::Unavailable(format!("spawn {}: {e}", binary.display()));
-    }
+    command
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
     eprintln!(
         "minewrap-gui: spawned daemon {} (config {}, log {})",
         binary.display(),
         config_path.display(),
         log_path.display()
     );
-    // The fresh daemon may (re)generate the token, so re-read it per poll.
-    for _ in 0..40 {
-        if probe(rt, &base, &settings.data_dir) {
-            return Startup::Spawned;
+    Ok(())
+}
+
+/// Gracefully stop local `minewrapd` (`SIGTERM`), wait for exit, then respawn it.
+pub async fn restart_local_daemon_async(
+    config_path: &Path,
+    settings: &LocalSettings,
+) -> Result<(), String> {
+    let base = base_url(settings);
+    send_sigterm_to_local_daemon()?;
+
+    // Wait up to 15 s for the old daemon to stop responding on `/health`.
+    let mut exited = false;
+    for _ in 0..60 {
+        if !probe_async(&base, &settings.data_dir).await {
+            exited = true;
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    Startup::Unavailable("daemon did not become healthy within 10 s".into())
+    if !exited {
+        return Err("local minewrapd did not exit within 15 s after SIGTERM".into());
+    }
+
+    spawn_daemon_detached(config_path, settings)?;
+    for _ in 0..40 {
+        if probe_async(&base, &settings.data_dir).await {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Err("restarted daemon did not become healthy within 10 s".into())
+}
+
+fn send_sigterm_to_local_daemon() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("pgrep").args(["-x", "minewrapd"]).output()
+            && out.status.success()
+        {
+            let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect();
+            if !pids.is_empty() {
+                let status = Command::new("kill")
+                    .arg("-TERM")
+                    .args(&pids)
+                    .status()
+                    .map_err(|e| format!("kill -TERM: {e}"))?;
+                if !status.success() {
+                    return Err(format!("kill -TERM exited with {status}"));
+                }
+                return Ok(());
+            }
+        }
+        let status = Command::new("pkill")
+            .args(["-TERM", "-x", "minewrapd"])
+            .status()
+            .map_err(|e| format!("pkill -TERM minewrapd: {e}"))?;
+        if !status.success() {
+            return Err(format!("pkill -TERM minewrapd exited with {status}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("local daemon restart is only supported on Unix".into())
+    }
 }
 
 fn probe(rt: &tokio::runtime::Runtime, base: &str, data_dir: &str) -> bool {
+    rt.block_on(probe_async(base, data_dir))
+}
+
+async fn probe_async(base: &str, data_dir: &str) -> bool {
     let client = RemoteClient::new(base.to_string(), read_token(data_dir));
-    rt.block_on(async {
-        client
-            .health_timeout(std::time::Duration::from_secs(1))
-            .await
-            .is_ok()
-    })
+    client
+        .health_timeout(std::time::Duration::from_secs(1))
+        .await
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_handles_prefixes_and_metadata() {
+        assert_eq!(parse_semver("1.12.1"), Some((1, 12, 1)));
+        assert_eq!(parse_semver("v1.10.0"), Some((1, 10, 0)));
+        assert_eq!(parse_semver("1.12.0-rc.1+build42"), Some((1, 12, 0)));
+        assert_eq!(parse_semver("1.12"), None);
+        assert_eq!(parse_semver(""), None);
+    }
+
+    #[test]
+    fn outdated_and_backup_capability_detection() {
+        assert!(daemon_is_outdated("1.10.0"));
+        assert!(!daemon_is_outdated(GUI_VERSION));
+
+        let old = HealthResponse {
+            status: "ok".into(),
+            api_version: "1.0".into(),
+            daemon_version: "1.10.0".into(),
+            capabilities: Vec::new(),
+        };
+        assert!(!daemon_supports_backups(&old));
+
+        let cap_advertised = HealthResponse {
+            status: "ok".into(),
+            api_version: "1.0".into(),
+            daemon_version: "1.10.0".into(),
+            capabilities: vec!["backups".into()],
+        };
+        assert!(daemon_supports_backups(&cap_advertised));
+
+        let new_ver = HealthResponse {
+            status: "ok".into(),
+            api_version: "1.0".into(),
+            daemon_version: "1.12.0".into(),
+            capabilities: Vec::new(),
+        };
+        assert!(daemon_supports_backups(&new_ver));
+    }
 }

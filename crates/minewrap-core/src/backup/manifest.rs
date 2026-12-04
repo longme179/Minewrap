@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::backup::{BackupManifest, BackupRecord, ModHashEntry};
+use crate::properties::confine_path;
 
 pub const INDEX_FILENAME: &str = "index.json";
 
@@ -65,28 +66,88 @@ fn hash_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Validate that `id` is a safe single-segment backup identifier (`[A-Za-z0-9._-]+`,
+/// non-empty, no leading `.`, no `..`, no `/`, `\`, or NUL).
+pub fn validate_backup_id(id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("backup_id must not be empty".into());
+    }
+    if id.starts_with('.') {
+        return Err(format!("invalid backup_id {id:?}: must not start with '.'"));
+    }
+    if id.contains("..") {
+        return Err(format!("invalid backup_id {id:?}: must not contain '..'"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "invalid backup_id {id:?}: only [A-Za-z0-9._-] are allowed"
+        ));
+    }
+    Ok(())
+}
+
+fn confine_or_join_in_dir(backup_dir: &Path, filename: &str) -> Result<PathBuf, String> {
+    let candidate = backup_dir.join(filename);
+    if candidate.exists() {
+        return confine_path(backup_dir, filename);
+    }
+    if backup_dir.exists() {
+        let base = std::fs::canonicalize(backup_dir)
+            .map_err(|e| format!("canonicalize backup_dir {:?}: {e}", backup_dir))?;
+        let joined = base.join(filename);
+        if joined.starts_with(&base) {
+            return Ok(joined);
+        }
+        return Err(format!("path {:?} escapes backup directory", filename));
+    }
+    Ok(candidate)
+}
+
+/// Resolve an archive filename inside `backup_dir` safely.
+pub fn resolve_archive_path(backup_dir: &Path, archive_filename: &str) -> Result<PathBuf, String> {
+    validate_backup_id(archive_filename)?;
+    confine_or_join_in_dir(backup_dir, archive_filename)
+}
+
 /// Path to the sidecar manifest `<backup_dir>/<id>.json`.
-pub fn sidecar_path(backup_dir: &Path, backup_id: &str) -> PathBuf {
-    backup_dir.join(format!("{backup_id}.json"))
+pub fn sidecar_path(backup_dir: &Path, backup_id: &str) -> Result<PathBuf, String> {
+    validate_backup_id(backup_id)?;
+    confine_or_join_in_dir(backup_dir, &format!("{backup_id}.json"))
 }
 
 /// Atomically write `<backup_dir>/<id>.json`.
 pub fn write_manifest(backup_dir: &Path, manifest: &BackupManifest) -> Result<PathBuf, String> {
+    validate_backup_id(&manifest.record.id)?;
     std::fs::create_dir_all(backup_dir).map_err(|e| format!("create backup dir: {e}"))?;
-    let path = sidecar_path(backup_dir, &manifest.record.id);
-    let tmp = backup_dir.join(format!("{}.json.tmp", manifest.record.id));
+    let path = sidecar_path(backup_dir, &manifest.record.id)?;
+    let tmp = confine_or_join_in_dir(backup_dir, &format!("{}.json.tmp", manifest.record.id))?;
     let data = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("serialize manifest: {e}"))?;
     std::fs::write(&tmp, data).map_err(|e| format!("write manifest tmp: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename manifest: {e}"))?;
-    Ok(path)
+    confine_path(backup_dir, &format!("{}.json", manifest.record.id))
 }
 
 /// Read `<backup_dir>/<id>.json`.
 pub fn read_manifest(backup_dir: &Path, backup_id: &str) -> Result<BackupManifest, String> {
-    let path = sidecar_path(backup_dir, backup_id);
+    validate_backup_id(backup_id)?;
+    let path = confine_path(backup_dir, &format!("{backup_id}.json"))?;
     let raw = std::fs::read(&path).map_err(|e| format!("read manifest {:?}: {e}", path))?;
     serde_json::from_slice(&raw).map_err(|e| format!("parse manifest {:?}: {e}", path))
+}
+
+/// Delete `<backup_dir>/<id>.json` if it exists.
+pub fn delete_manifest(backup_dir: &Path, backup_id: &str) -> Result<(), String> {
+    validate_backup_id(backup_id)?;
+    let filename = format!("{backup_id}.json");
+    if backup_dir.join(&filename).exists() {
+        let path = confine_path(backup_dir, &filename)?;
+        std::fs::remove_file(&path).map_err(|e| format!("remove sidecar {:?}: {e}", path))?;
+    }
+    Ok(())
 }
 
 /// Load `index.json` sorted newest-first (`created_at` descending).
@@ -139,17 +200,13 @@ pub fn upsert_record(
 /// Delete the archive file and sidecar manifest for `record` if they exist.
 pub fn delete_record_files(backup_dir: &Path, record: &BackupRecord) -> Result<(), String> {
     if !record.archive_filename.is_empty() {
-        let archive_path = backup_dir.join(&record.archive_filename);
+        let archive_path = resolve_archive_path(backup_dir, &record.archive_filename)?;
         if archive_path.exists() {
             std::fs::remove_file(&archive_path)
                 .map_err(|e| format!("remove archive {:?}: {e}", archive_path))?;
         }
     }
-    let meta_path = sidecar_path(backup_dir, &record.id);
-    if meta_path.exists() {
-        std::fs::remove_file(&meta_path)
-            .map_err(|e| format!("remove sidecar {:?}: {e}", meta_path))?;
-    }
+    delete_manifest(backup_dir, &record.id)?;
     Ok(())
 }
 
@@ -219,6 +276,34 @@ mod tests {
         let manifest = read_manifest(&dir, &rec.id).unwrap();
         assert_eq!(manifest.record, rec);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_backup_id_rejects_traversal_and_bad_chars() {
+        assert!(validate_backup_id("20261204T150000Z-abcd").is_ok());
+        assert!(validate_backup_id("snap_1.tar.zst").is_ok());
+        assert!(validate_backup_id("my-backup_01").is_ok());
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "foo/bar",
+            "foo\\bar",
+            "a..b",
+            ".hidden",
+            "bad\0id",
+            "id with space",
+        ] {
+            assert!(validate_backup_id(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let dir = unique_tmp("traversal");
+        assert!(read_manifest(&dir, "../evil").is_err());
+        assert!(delete_manifest(&dir, "../evil").is_err());
+        assert!(resolve_archive_path(&dir, "../evil.tar.zst").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
