@@ -4,23 +4,28 @@
 
 # Minewrap
 
-Fast, light desktop manager for Minecraft Java Edition servers (one or many, local or remote). A pure-Rust Slint GUI over a headless Rust daemon: since **v1.10.0** `minewrapd` (axum REST+WebSocket) is the always-on half — servers, SLP status polling and Discord posts keep running with the window closed — and the GUI is a pure client that auto-spawns it on demand.
+Fast, light desktop manager for Minecraft Java Edition servers (one or many, local or remote). A pure-Rust Slint GUI over a headless Rust daemon: since **v1.10.0** `minewrapd` (axum REST+WebSocket) is the always-on half — servers, SLP status polling, backups, and Discord posts keep running with the window closed — and the GUI is a pure client that auto-spawns it on demand.
 
 **AppImage (Linux x86_64) is the primary distribution.** Prebuilt AppImages are published on [GitHub Releases](https://github.com/longme179/Minewrap/releases).
 
-## Screenshots
+## Highlights (v1.12.1)
 
-| Console | Settings |
-|:---:|:---:|
-| <img src="docs/screenshots/console-offline.png" width="440" alt="Console tab with server offline"><br>**Console** — live server logs, filtering, and command input | <img src="docs/screenshots/settings-launch.png" width="440" alt="Settings tab with launch configuration"><br>**Settings** — launch mode, Java runtime, RAM, probe, restart policy |
+- **Material 3 Expressive + Multi-Theme Engine**: Pure-Rust Slint 1.18 UI with a Dynamic HCT Seed Generator (`TonalSpot`, `Expressive`, `Vibrant`, `Fidelity`, `Neutral`; Light/Dark/System; Standard/Medium/High contrast), 20 curated open-source presets (Catppuccin Mocha/Macchiato/Frappé/Latte + 14 accents, Rosé Pine, Tokyo Night, Gruvbox, Nord, Everforest, Dracula, Kanagawa Wave, Flexoki), a live Theme Studio, and a responsive tiling-WM layout (verified on Niri WM).
+- **Native Server Backup & Restore**: `tar.zst`, `tar.gz`, and external deduplicated `restic` / `kopia` engines; `ProcessManager` `save-off` → `save-all flush` → `save-on` with crash-safe recovery; single-pass SHA-256; GFS + quota retention; cron/interval scheduling; built-in pure-Rust **S3/R2/MinIO** (SigV4) & **SFTP** (`russh`) uploaders plus Local/WebDAV/Rclone; and a Safe Restore modal.
 
-| Properties | Mods |
-|:---:|:---:|
-| <img src="docs/screenshots/server-properties.png" width="440" alt="Properties tab showing raw server.properties"><br>**Properties** — edit `server.properties` directly, preserving comments and order | <img src="docs/screenshots/mods.png" width="440" alt="Mods tab listing installed mods"><br>**Mods** — search installed mods, see sizes, enable/disable |
+## Demo & Multi-Theme Gallery
 
-| Notifications | Console (server online) |
+| Catppuccin Mocha | Catppuccin Latte |
 |:---:|:---:|
-| <img src="docs/screenshots/notifications-discord.png" width="440" alt="Notifications tab with Discord webhook settings"><br>**Notifications** — Discord webhook status posts with write-only URL storage | <img src="docs/screenshots/console-online.png" width="440" alt="Console tab streaming live server logs"><br>**Console** — log stream backfill and live tail while the server runs |
+| <img src="docs/screenshots/theme-catppuccin-mocha.png" width="440" alt="Minewrap in Catppuccin Mocha dark theme with Mauve accent"><br>**Catppuccin Mocha** — Dark, Mauve accent | <img src="docs/screenshots/theme-catppuccin-latte.png" width="440" alt="Minewrap in Catppuccin Latte light theme with Blue accent"><br>**Catppuccin Latte** — Light mode, Blue accent |
+
+| Tokyo Night | Rosé Pine |
+|:---:|:---:|
+| <img src="docs/screenshots/theme-tokyo-night.png" width="440" alt="Minewrap in Tokyo Night theme"><br>**Tokyo Night** | <img src="docs/screenshots/theme-rose-pine.png" width="440" alt="Minewrap in Rosé Pine theme"><br>**Rosé Pine** |
+
+| Gruvbox Dark | Responsive Tiling Layout |
+|:---:|:---:|
+| <img src="docs/screenshots/theme-gruvbox-dark.png" width="440" alt="Minewrap in Gruvbox Dark theme"><br>**Gruvbox Dark** | <img src="docs/screenshots/responsive-niri-33.png" width="440" alt="Minewrap responsive 33% column layout on Niri WM with slide-over drawer"><br>**Responsive Tiling Layout** — 33% column on Niri WM with slide-over drawer |
 
 ## Quick start
 
@@ -54,7 +59,7 @@ cargo run -p minewrap-gui --no-default-features
 cargo run -p minewrapd -- --config examples/minewrap.toml
 ```
 
-> **v1.10.0:** closing the GUI no longer stops servers. The GUI
+> **v1.10.0+:** closing the GUI no longer stops servers. The GUI
 > auto-spawns `minewrapd` and only disconnects on exit. To stop
 > everything: `systemctl --user stop minewrapd` (or `kill -TERM` the
 > daemon) — it stops every instance gracefully, then exits.
@@ -67,19 +72,19 @@ See [`docs/BUILD_APPIMAGE.md`](docs/BUILD_APPIMAGE.md) for full AppImage build p
 build.sh               # build-from-source script (native daemon-only or daemon + Slint GUI)
 Cargo.toml             # Rust workspace
 Cargo.lock             # locked Rust dependencies (reproducible builds)
-crates/minewrap-core   # core: config, process, logs, poller, discord, properties, mods
-crates/minewrapd       # headless axum daemon (REST + WS): state keeper, SLP poller, Discord service
-crates/minewrap-gui    # pure-Rust Slint GUI client (auto-spawns minewrapd)
+crates/minewrap-core   # core: config, process, logs, poller, discord, properties, mods, backup/
+crates/minewrapd       # headless axum daemon (REST + WS): state keeper, SLP poller, Discord & backup services
+crates/minewrap-gui    # pure-Rust Slint GUI client (auto-spawns minewrapd, theme/ engine & Theme Studio)
 crates/minewrap-remote # reqwest + WS client + shared DTOs (used by the GUI)
 packaging/             # AppImage build script, AppRun/desktop, systemd unit
 examples/              # example config
-docs/                  # documentation
+docs/                  # documentation and screenshots
 ```
 
 ## Build checks
 
 ```bash
-cargo build --workspace
+cargo test --workspace
 cargo build -p minewrap-gui --no-default-features
 ```
 
