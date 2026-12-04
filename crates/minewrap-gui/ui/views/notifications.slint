@@ -44,6 +44,7 @@ export component NotificationsView inherits ScrollView {
                 color: Theme.on-surface;
                 font-size: Theme.headline-sm;
                 font-weight: 600;
+                vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
             if root.notif-load-error != "": ErrorText { content: root.notif-load-error; }
@@ -90,6 +91,7 @@ export component NotificationsView inherits ScrollView {
                             width: 130px;
                             edited => { root.touched(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     HorizontalLayout {
@@ -101,6 +103,7 @@ export component NotificationsView inherits ScrollView {
                             width: 130px;
                             edited => { root.touched(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     HorizontalLayout {
@@ -112,6 +115,7 @@ export component NotificationsView inherits ScrollView {
                             width: 130px;
                             edited => { root.touched(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     HorizontalLayout {
@@ -123,6 +127,7 @@ export component NotificationsView inherits ScrollView {
                             width: 130px;
                             edited => { root.touched(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     M3Checkbox {
@@ -140,6 +145,7 @@ export component NotificationsView inherits ScrollView {
                             width: 130px;
                             edited => { root.touched(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     Text { text: "Redact regexes (one per line)"; color: Theme.on-surface-variant; font-size: Theme.body-md; }

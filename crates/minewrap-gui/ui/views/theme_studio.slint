@@ -9,9 +9,44 @@ import { TonalCard } from "../components/m3_cards.slint";
 import { StatusBadge, TelemetryChip } from "../components/m3_badges.slint";
 import { SegmentedTabs } from "../components/m3_nav.slint";
 
+component AccentDot inherits Rectangle {
+    in property <color> swatch;
+    in property <bool> selected: false;
+    callback clicked();
+
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.shape-full;
+    background: root.swatch;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Theme.on-surface;
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component QuickSwatch inherits Rectangle {
+    in property <color> swatch;
+    in property <bool> selected: false;
+    callback clicked();
+
+    width: 26px;
+    height: 26px;
+    border-radius: Theme.shape-full;
+    background: root.swatch;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Theme.on-surface;
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component ThemeStudioView inherits ScrollView {
     in property <[ThemePresetRow]> presets: [];
     in property <[ThemeAccentRow]> accents: [];
+    in property <bool> is-compact: false;
     in-out property <string> engine: "preset"; // "preset" | "hct"
     in-out property <string> active-preset-id: "catppuccin-mocha";
     in-out property <string> active-accent-id: "mauve";
@@ -48,10 +83,12 @@ export component ThemeStudioView inherits ScrollView {
                 vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
-            TelemetryChip {
-                y: (parent.height - self.height) / 2;
-                label: "WCAG " + root.contrast-grade;
-                accent-color: Theme.status-online;
+            VerticalLayout {
+                alignment: center;
+                TelemetryChip {
+                    label: "WCAG " + root.contrast-grade;
+                    accent-color: Theme.status-online;
+                }
             }
         }
 
@@ -77,9 +114,18 @@ export component ThemeStudioView inherits ScrollView {
                         vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    StatusBadge { label: "online"; code: 0; }
-                    TelemetryChip { label: "12/20 players"; accent-color: Theme.secondary; }
-                    TelemetryChip { label: "1.21.4"; accent-color: Theme.tertiary; }
+                    VerticalLayout {
+                        alignment: center;
+                        StatusBadge { label: "online"; code: 0; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        TelemetryChip { label: "12/20 players"; accent-color: Theme.secondary; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        TelemetryChip { label: "1.21.4"; accent-color: Theme.tertiary; }
+                    }
                 }
 
                 Rectangle {
@@ -132,19 +178,46 @@ export component ThemeStudioView inherits ScrollView {
                     padding: Theme.space-16;
                     spacing: Theme.space-8;
                     Text { text: "Catppuccin Accent"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
-                    HorizontalLayout {
+                    if !root.is-compact: HorizontalLayout {
                         spacing: Theme.space-6;
-                        for acc in root.accents: Rectangle {
-                            width: 24px;
-                            height: 24px;
-                            border-radius: Theme.shape-full;
-                            background: acc.swatch;
-                            border-width: root.active-accent-id == acc.id ? 2px : 0px;
-                            border-color: Theme.on-surface;
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.select-accent(acc.id); }
+                        for acc in root.accents: AccentDot {
+                            swatch: acc.swatch;
+                            selected: root.active-accent-id == acc.id;
+                            clicked => { root.select-accent(acc.id); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.is-compact: VerticalLayout {
+                        spacing: Theme.space-6;
+                        HorizontalLayout {
+                            spacing: Theme.space-6;
+                            for i in [0, 1, 2, 3, 4, 5, 6]: AccentDot {
+                                visible: i < root.accents.length;
+                                width: i < root.accents.length ? 24px : 0px;
+                                swatch: i < root.accents.length ? root.accents[i].swatch : transparent;
+                                selected: i < root.accents.length && root.active-accent-id == root.accents[i].id;
+                                clicked => {
+                                    if (i < root.accents.length) {
+                                        root.select-accent(root.accents[i].id);
+                                    }
+                                }
                             }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-6;
+                            for i in [7, 8, 9, 10, 11, 12, 13]: AccentDot {
+                                visible: i < root.accents.length;
+                                width: i < root.accents.length ? 24px : 0px;
+                                swatch: i < root.accents.length ? root.accents[i].swatch : transparent;
+                                selected: i < root.accents.length && root.active-accent-id == root.accents[i].id;
+                                clicked => {
+                                    if (i < root.accents.length) {
+                                        root.select-accent(root.accents[i].id);
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                     }
                 }
@@ -170,13 +243,15 @@ export component ThemeStudioView inherits ScrollView {
                             padding-right: Theme.space-12;
                             spacing: Theme.space-10;
                             // Swatch dots
-                            HorizontalLayout {
-                                spacing: 4px;
+                            VerticalLayout {
                                 alignment: center;
-                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-surface; border-width: 1px; border-color: Theme.outline; }
-                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-primary; }
-                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-secondary; }
-                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-tertiary; }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Rectangle { width: 14px; height: 14px; border-radius: Theme.shape-full; background: p.preview-surface; border-width: 1px; border-color: Theme.outline; }
+                                    Rectangle { width: 14px; height: 14px; border-radius: Theme.shape-full; background: p.preview-primary; }
+                                    Rectangle { width: 14px; height: 14px; border-radius: Theme.shape-full; background: p.preview-secondary; }
+                                    Rectangle { width: 14px; height: 14px; border-radius: Theme.shape-full; background: p.preview-tertiary; }
+                                }
                             }
                             Text {
                                 text: p.name;
@@ -185,11 +260,14 @@ export component ThemeStudioView inherits ScrollView {
                                 font-weight: root.active-preset-id == p.id ? 600 : 400;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
+                                overflow: elide;
                             }
-                            TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: p.is-dark ? "Dark" : "Light";
-                                accent-color: Theme.on-surface-variant;
+                            VerticalLayout {
+                                alignment: center;
+                                TelemetryChip {
+                                    label: p.is-dark ? "Dark" : "Light";
+                                    accent-color: Theme.on-surface-variant;
+                                }
                             }
                         }
                     }
@@ -214,24 +292,41 @@ export component ThemeStudioView inherits ScrollView {
                         font-family: "Noto Sans Mono";
                         edited(v) => { root.set-seed-hex(v); }
                     }
-                    // Quick Minecraft-inspired swatches
-                    for swatch in ["#10b981", "#e11d48", "#8b5cf6", "#3b82f6", "#f59e0b", "#06b6d4"]: Rectangle {
-                        width: 26px;
-                        height: 26px;
-                        y: 4px;
-                        border-radius: Theme.shape-full;
-                        background: swatch == "#10b981" ? #10b981
-                            : swatch == "#e11d48" ? #e11d48
-                            : swatch == "#8b5cf6" ? #8b5cf6
-                            : swatch == "#3b82f6" ? #3b82f6
-                            : swatch == "#f59e0b" ? #f59e0b : #06b6d4;
-                        border-width: root.seed-hex == swatch ? 2px : 0px;
-                        border-color: Theme.on-surface;
-                        TouchArea {
-                            mouse-cursor: pointer;
+                    // Quick Minecraft-inspired swatches (inline on wide)
+                    if !root.is-compact: HorizontalLayout {
+                        spacing: Theme.space-8;
+                        for swatch in [#10b981, #e11d48, #8b5cf6, #3b82f6, #f59e0b, #06b6d4]: VerticalLayout {
+                            alignment: center;
+                            QuickSwatch {
+                                swatch: swatch;
+                                selected: false;
+                                clicked => {
+                                    root.seed-hex = swatch == #10b981 ? "#10b981"
+                                        : swatch == #e11d48 ? "#e11d48"
+                                        : swatch == #8b5cf6 ? "#8b5cf6"
+                                        : swatch == #3b82f6 ? "#3b82f6"
+                                        : swatch == #f59e0b ? "#f59e0b" : "#06b6d4";
+                                    root.set-seed-hex(root.seed-hex);
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.is-compact: HorizontalLayout {
+                    spacing: Theme.space-8;
+                    for swatch in [#10b981, #e11d48, #8b5cf6, #3b82f6, #f59e0b, #06b6d4]: VerticalLayout {
+                        alignment: center;
+                        QuickSwatch {
+                            swatch: swatch;
+                            selected: false;
                             clicked => {
-                                root.seed-hex = swatch;
-                                root.set-seed-hex(swatch);
+                                root.seed-hex = swatch == #10b981 ? "#10b981"
+                                    : swatch == #e11d48 ? "#e11d48"
+                                    : swatch == #8b5cf6 ? "#8b5cf6"
+                                    : swatch == #3b82f6 ? "#3b82f6"
+                                    : swatch == #f59e0b ? "#f59e0b" : "#06b6d4";
+                                root.set-seed-hex(root.seed-hex);
                             }
                         }
                     }

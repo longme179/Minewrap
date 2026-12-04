@@ -23,12 +23,12 @@ export component M3Button inherits Rectangle {
     height: root.compact ? 28px : 34px;
     width: max(root.compact ? 72px : 88px, lbl.preferred-width + (root.compact ? Theme.space-20 : Theme.space-24));
     border-radius: root.compact ? Theme.shape-sm : Theme.shape-full;
-    border-width: root.variant == "outlined" ? Theme.hairline : 0px;
+    border-width: ((!root.enabled && root.variant != "text") || root.variant == "outlined") ? Theme.hairline : 0px;
     border-color: !root.enabled ? Theme.outline-variant
         : (root.active ? Theme.primary : Theme.outline);
 
     background: !root.enabled
-        ? (root.variant == "text" ? transparent : Theme.surface-container)
+        ? (root.variant == "text" ? transparent : Theme.surface-container-high)
         : root.variant == "filled" ? Theme.primary
         : root.variant == "tonal" ? (root.active ? Theme.primary-container : Theme.secondary-container)
         : root.variant == "danger" ? Theme.error-container
@@ -60,7 +60,7 @@ export component M3Button inherits Rectangle {
 
     lbl := Text {
         text: root.label;
-        color: !root.enabled ? Theme.outline
+        color: !root.enabled ? Theme.on-surface-variant
             : root.variant == "filled" ? Theme.on-primary
             : root.variant == "tonal" ? (root.active ? Theme.on-primary-container : Theme.on-secondary-container)
             : root.variant == "danger" ? Theme.on-error-container
@@ -75,6 +75,7 @@ export component M3Button inherits Rectangle {
 component ConnectedSegment inherits Rectangle {
     in property <string> label: "";
     in property <bool> enabled: true;
+    in property <bool> compact: false;
     in property <color> fill-color: Theme.primary;
     in property <color> text-color: Theme.on-primary;
     in property <length> r-tl: Theme.shape-xs;
@@ -83,13 +84,15 @@ component ConnectedSegment inherits Rectangle {
     in property <length> r-br: Theme.shape-xs;
     callback clicked;
 
-    height: 36px;
-    width: max(84px, content.preferred-width + Theme.space-24);
+    height: 34px;
+    width: max(root.compact ? 64px : 76px, content.preferred-width);
     border-top-left-radius: root.r-tl;
     border-bottom-left-radius: root.r-bl;
     border-top-right-radius: root.r-tr;
     border-bottom-right-radius: root.r-br;
-    background: root.enabled ? root.fill-color : Theme.surface-container;
+    border-width: root.enabled ? 0px : Theme.hairline;
+    border-color: Theme.outline-variant;
+    background: root.enabled ? root.fill-color : Theme.surface-container-high;
     animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
 
     Rectangle {
@@ -112,14 +115,17 @@ component ConnectedSegment inherits Rectangle {
     }
 
     content := HorizontalLayout {
-        padding-left: Theme.space-12;
-        padding-right: Theme.space-12;
+        padding-left: root.compact ? Theme.space-8 : Theme.space-12;
+        padding-right: root.compact ? Theme.space-8 : Theme.space-12;
         spacing: Theme.space-6;
         alignment: center;
-        @children
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
         Text {
             text: root.label;
-            color: root.enabled ? root.text-color : Theme.outline;
+            color: root.enabled ? root.text-color : Theme.on-surface-variant;
             font-size: Theme.label-lg;
             font-weight: 600;
             vertical-alignment: center;
@@ -132,31 +138,35 @@ export component ConnectedGroup inherits HorizontalLayout {
     in property <bool> can-start: false;
     in property <bool> can-stop: false;
     in property <bool> can-restart: false;
+    in property <bool> compact: false;
     callback start-clicked;
     callback stop-clicked;
     callback restart-clicked;
 
+    height: 34px;
     spacing: 2px;
 
     ConnectedSegment {
         label: "Start";
         enabled: root.can-start;
+        compact: root.compact;
         fill-color: Theme.primary;
         text-color: Theme.on-primary;
-        r-tl: Theme.shape-lg;
-        r-bl: Theme.shape-lg;
+        r-tl: 17px;
+        r-bl: 17px;
         r-tr: Theme.shape-xs;
         r-br: Theme.shape-xs;
         clicked => { root.start-clicked(); }
         IconPlay {
             size: 14px;
-            icon-color: root.can-start ? Theme.on-primary : Theme.outline;
+            icon-color: root.can-start ? Theme.on-primary : Theme.on-surface-variant;
         }
     }
 
     ConnectedSegment {
         label: "Stop";
         enabled: root.can-stop;
+        compact: root.compact;
         fill-color: Theme.error-container;
         text-color: Theme.on-error-container;
         r-tl: Theme.shape-xs;
@@ -166,23 +176,24 @@ export component ConnectedGroup inherits HorizontalLayout {
         clicked => { root.stop-clicked(); }
         IconStop {
             size: 14px;
-            icon-color: root.can-stop ? Theme.on-error-container : Theme.outline;
+            icon-color: root.can-stop ? Theme.on-error-container : Theme.on-surface-variant;
         }
     }
 
     ConnectedSegment {
         label: "Restart";
         enabled: root.can-restart;
+        compact: root.compact;
         fill-color: Theme.secondary-container;
         text-color: Theme.on-secondary-container;
         r-tl: Theme.shape-xs;
         r-bl: Theme.shape-xs;
-        r-tr: Theme.shape-lg;
-        r-br: Theme.shape-lg;
+        r-tr: 17px;
+        r-br: 17px;
         clicked => { root.restart-clicked(); }
         IconRestart {
             size: 14px;
-            icon-color: root.can-restart ? Theme.on-secondary-container : Theme.outline;
+            icon-color: root.can-restart ? Theme.on-secondary-container : Theme.on-surface-variant;
         }
     }
 }

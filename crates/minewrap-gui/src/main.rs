@@ -2802,6 +2802,7 @@ fn apply_theme_to_global(t: &Theme<'_>, r: &ResolvedTheme) {
         t.set_anim_slow(350);
     }
 
+    // theme.slint defines the type scale in logical `px` (`24px`..`8.5px`).
     let s = r.font_scale;
     t.set_display_sm(24.0 * s);
     t.set_headline_sm(18.0 * s);

@@ -30,14 +30,20 @@ export component ModsView inherits ScrollView {
                 color: Theme.on-surface;
                 font-size: Theme.headline-sm;
                 font-weight: 600;
+                vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
-            M3TextField {
-                text <=> root.mods-filter;
-                placeholder-text: "Search mods…";
-                font-size: Theme.body-lg;
-                width: 240px;
-                edited => { root.touched(); }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                min-width: 80px;
+                max-width: 240px;
+                M3TextField {
+                    text <=> root.mods-filter;
+                    placeholder-text: "Search mods…";
+                    font-size: Theme.body-lg;
+                    edited => { root.touched(); }
+                }
             }
             if root.mods-loading: Text {
                 text: "Loading…";
@@ -55,9 +61,12 @@ export component ModsView inherits ScrollView {
                 font-size: Theme.body-md;
                 vertical-alignment: center;
             }
-            if root.mods-status != "": TelemetryChip {
-                label: root.mods-status;
-                accent-color: Theme.on-surface-variant;
+            if root.mods-status != "": VerticalLayout {
+                alignment: center;
+                TelemetryChip {
+                    label: root.mods-status;
+                    accent-color: Theme.on-surface-variant;
+                }
             }
             Rectangle { horizontal-stretch: 1; }
         }
@@ -108,16 +117,20 @@ export component ModsView inherits ScrollView {
                     width: 72px;
                     vertical-alignment: center;
                 }
-                TelemetryChip {
-                    y: (parent.height - self.height) / 2;
-                    label: root.mods-busy == m.name ? "Working…" : (m.enabled ? "enabled" : "disabled");
-                    accent-color: m.enabled ? Theme.status-online : Theme.on-surface-variant;
+                VerticalLayout {
+                    alignment: center;
+                    TelemetryChip {
+                        label: root.mods-busy == m.name ? "Working…" : (m.enabled ? "enabled" : "disabled");
+                        accent-color: m.enabled ? Theme.status-online : Theme.on-surface-variant;
+                    }
                 }
-                M3Switch {
-                    y: (parent.height - self.height) / 2;
-                    checked: m.enabled;
-                    enabled: root.mods-busy != m.name;
-                    toggled(next) => { root.toggle(m.name, next); }
+                VerticalLayout {
+                    alignment: center;
+                    M3Switch {
+                        checked: m.enabled;
+                        enabled: root.mods-busy != m.name;
+                        toggled(next) => { root.toggle(m.name, next); }
+                    }
                 }
             }
         }

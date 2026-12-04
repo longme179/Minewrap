@@ -25,12 +25,15 @@ export component PropertiesView inherits VerticalLayout {
             color: Theme.on-surface;
             font-size: Theme.headline-sm;
             font-weight: 600;
+            vertical-alignment: center;
         }
         Rectangle { horizontal-stretch: 1; }
-        TelemetryChip {
-            y: (parent.height - self.height) / 2;
-            label: root.properties-dirty ? "Unsaved changes" : "Saved";
-            accent-color: root.properties-dirty ? Theme.status-starting : Theme.on-surface-variant;
+        VerticalLayout {
+            alignment: center;
+            TelemetryChip {
+                label: root.properties-dirty ? "Unsaved changes" : "Saved";
+                accent-color: root.properties-dirty ? Theme.status-starting : Theme.on-surface-variant;
+            }
         }
         if root.properties-loading: Text {
             text: "Loading…";

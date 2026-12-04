@@ -13,6 +13,7 @@ import { M3TextField, M3Checkbox, M3Select } from "components/m3_inputs.slint";
 import { TonalCard, InstanceRow, ConfirmDialog } from "components/m3_cards.slint";
 import { NavRail } from "components/m3_nav.slint";
 import { StatusBadge, TelemetryChip } from "components/m3_badges.slint";
+import { IconMenu } from "components/icons.slint";
 
 import { ConsoleView } from "views/console.slint";
 import { BackupsView, RestoreConfirmDialog } from "views/backups.slint";
@@ -23,13 +24,126 @@ import { NotificationsView } from "views/notifications.slint";
 import { NodesView } from "views/nodes.slint";
 import { ThemeStudioView } from "views/theme_studio.slint";
 
+component InstanceSidebar inherits Rectangle {
+    in property <[NodeRow]> nodes: [];
+    in property <string> selected-node: "";
+    in property <string> selected-id: "";
+    callback pick-node(string);
+    callback pick-inst(string, string);
+    callback add-node();
+    callback add-instance();
+
+    background: Theme.surface-container-low;
+    border-width: 0px;
+
+    TouchArea { clicked => {} }
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            padding: Theme.space-12;
+            spacing: Theme.space-6;
+            Text {
+                text: "NODES & INSTANCES";
+                color: Theme.on-surface-variant;
+                font-size: Theme.label-sm;
+                font-weight: 600;
+                height: Theme.line-h;
+                vertical-alignment: center;
+            }
+            for node in root.nodes: VerticalLayout {
+                spacing: 2px;
+                Rectangle {
+                    height: 38px;
+                    border-radius: Theme.shape-sm;
+                    background: root.selected-node == node.id ? Theme.surface-container-high
+                        : (node-ta.has-hover ? Theme.surface-container : transparent);
+                    node-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick-node(node.id); }
+                    }
+                    HorizontalLayout {
+                        padding-left: Theme.space-8;
+                        padding-right: Theme.space-8;
+                        spacing: Theme.space-8;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: Theme.shape-full;
+                                background: Theme.state-color(node.code);
+                            }
+                        }
+                        Text {
+                            text: node.name;
+                            color: Theme.on-surface;
+                            font-size: Theme.body-lg;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: node.state;
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.label-sm;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                for inst in node.instances: InstanceRow {
+                    id: inst.id;
+                    name: inst.name;
+                    state: inst.state;
+                    code: inst.code;
+                    selected: root.selected-node == node.id && root.selected-id == inst.id;
+                    picked => { root.pick-inst(node.id, inst.id); }
+                }
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                spacing: Theme.space-6;
+                M3Button {
+                    label: "+ Node";
+                    variant: "outlined";
+                    compact: true;
+                    horizontal-stretch: 1;
+                    clicked => { root.add-node(); }
+                }
+                M3Button {
+                    label: "+ Instance";
+                    variant: "tonal";
+                    compact: true;
+                    horizontal-stretch: 1;
+                    clicked => { root.add-instance(); }
+                }
+            }
+        }
+    }
+}
+
 export component App inherits Window {
-    width: Theme.win-w;
-    height: Theme.win-h;
+    preferred-width: Theme.win-w;
+    preferred-height: Theme.win-h;
+    min-width: 520px;
+    min-height: 440px;
     title: "Minewrap";
     background: Theme.surface-dim;
     default-font-family: "Noto Sans";
     default-font-size: Theme.body-lg;
+
+    property <bool> is-compact: false;
+    property <bool> is-narrow: false;
+    in-out property <bool> sidebar-drawer-open: false;
+
+    changed width => {
+        root.is-compact = root.width < 960px;
+        root.is-narrow = root.width < 680px;
+    }
 
     in-out property <[InstRow]> instances;
     in-out property <[NodeRow]> nodes: [];
@@ -289,6 +403,10 @@ export component App inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.sidebar-drawer-open) {
+                    root.sidebar-drawer-open = false;
+                    return accept;
+                }
                 fs.focus();
                 return accept;
             }
@@ -306,97 +424,22 @@ export component App inherits Window {
                 NavRail {
                     active-tab: root.settings-tab;
                     expanded <=> root.rail-expanded;
+                    compact: root.is-compact;
+                    narrow: root.is-narrow;
                     navigate(t) => { root.navigate-tab(t); }
                 }
 
-                // ---- 2. Instance Drawer / Sidebar ----
-                Rectangle {
-                    width: 244px;
-                    background: Theme.surface-container-low;
-                    border-width: 0px;
-                    ScrollView {
-                        width: parent.width;
-                        height: parent.height;
-                        VerticalLayout {
-                            padding: Theme.space-12;
-                            spacing: Theme.space-6;
-                            Text {
-                                text: "NODES & INSTANCES";
-                                color: Theme.on-surface-variant;
-                                font-size: Theme.label-sm;
-                                font-weight: 600;
-                                height: Theme.line-h;
-                            }
-                            for node in root.nodes: VerticalLayout {
-                                spacing: 2px;
-                                Rectangle {
-                                    height: 38px;
-                                    border-radius: Theme.shape-sm;
-                                    background: root.selected-node == node.id ? Theme.surface-container-high
-                                        : (node-ta.has-hover ? Theme.surface-container : transparent);
-                                    node-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.pick-node(node.id); }
-                                    }
-                                    HorizontalLayout {
-                                        padding-left: Theme.space-8;
-                                        padding-right: Theme.space-8;
-                                        spacing: Theme.space-8;
-                                        Rectangle {
-                                            width: 8px;
-                                            height: 8px;
-                                            y: 15px;
-                                            border-radius: Theme.shape-full;
-                                            background: Theme.state-color(node.code);
-                                        }
-                                        Text {
-                                            text: node.name;
-                                            color: Theme.on-surface;
-                                            font-size: Theme.body-lg;
-                                            font-weight: 600;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                        }
-                                        Text {
-                                            text: node.state;
-                                            color: Theme.on-surface-variant;
-                                            font-size: Theme.label-sm;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                                for inst in node.instances: InstanceRow {
-                                    id: inst.id;
-                                    name: inst.name;
-                                    state: inst.state;
-                                    code: inst.code;
-                                    selected: root.selected-node == node.id && root.selected-id == inst.id;
-                                    picked => { root.pick-inst(node.id, inst.id); }
-                                }
-                            }
-
-                            Rectangle { vertical-stretch: 1; }
-
-                            HorizontalLayout {
-                                spacing: Theme.space-6;
-                                M3Button {
-                                    label: "+ Node";
-                                    variant: "outlined";
-                                    compact: true;
-                                    horizontal-stretch: 1;
-                                    clicked => { root.add-node(); }
-                                }
-                                M3Button {
-                                    label: "+ Instance";
-                                    variant: "tonal";
-                                    compact: true;
-                                    horizontal-stretch: 1;
-                                    clicked => { root.add-instance(); }
-                                }
-                            }
-                        }
-                    }
+                // ---- 2. Instance Drawer / Sidebar (docked on wide & compact) ----
+                if !root.is-narrow: InstanceSidebar {
+                    width: root.is-compact ? 188px : 232px;
+                    animate width { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+                    nodes: root.nodes;
+                    selected-node: root.selected-node;
+                    selected-id: root.selected-id;
+                    pick-node(id) => { root.pick-node(id); }
+                    pick-inst(nid, iid) => { root.pick-inst(nid, iid); }
+                    add-node => { root.add-node(); }
+                    add-instance => { root.add-instance(); }
                 }
 
                 // ---- 3. Main Workspace ----
@@ -404,61 +447,166 @@ export component App inherits Window {
                     horizontal-stretch: 1;
                     background: Theme.surface;
                     VerticalLayout {
-                        padding: Theme.space-16;
+                        padding: root.is-narrow ? Theme.space-10 : Theme.space-16;
                         spacing: Theme.space-12;
 
                         // Unified Top App Bar
                         TonalCard {
-                            height: 60px;
-                            HorizontalLayout {
-                                padding-left: Theme.space-16;
-                                padding-right: Theme.space-12;
-                                spacing: Theme.space-10;
-                                VerticalLayout {
-                                    alignment: center;
-                                    spacing: 2px;
-                                    Text {
-                                        text: root.instance-name == "" ? "No instance selected" : root.instance-name;
-                                        color: Theme.on-surface;
-                                        font-size: Theme.title-lg;
-                                        font-weight: 600;
-                                        overflow: elide;
+                            VerticalLayout {
+                                padding-left: root.is-narrow ? Theme.space-10 : Theme.space-16;
+                                padding-right: root.is-narrow ? Theme.space-10 : Theme.space-12;
+                                padding-top: Theme.space-10;
+                                padding-bottom: Theme.space-10;
+                                spacing: Theme.space-8;
+
+                                // Wide: single crisp row
+                                if !root.is-compact: HorizontalLayout {
+                                    spacing: Theme.space-10;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: root.instance-name == "" ? "No instance selected" : root.instance-name;
+                                            color: Theme.on-surface;
+                                            font-size: Theme.title-lg;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        if root.instance-name != "": HorizontalLayout {
+                                            spacing: Theme.space-6;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                StatusBadge {
+                                                    label: root.instance-state;
+                                                    code: root.instance-code;
+                                                }
+                                            }
+                                            if root.instance-players != "": VerticalLayout {
+                                                alignment: center;
+                                                TelemetryChip {
+                                                    label: root.instance-players;
+                                                    accent-color: Theme.secondary;
+                                                }
+                                            }
+                                            if root.instance-version != "": VerticalLayout {
+                                                alignment: center;
+                                                TelemetryChip {
+                                                    label: root.instance-version;
+                                                    accent-color: Theme.tertiary;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ConnectedGroup {
+                                            compact: false;
+                                            can-start: root.instance-name != "" && root.can-start(root.instance-code);
+                                            can-stop: root.instance-name != "" && root.can-stop(root.instance-code);
+                                            can-restart: root.instance-name != "" && root.can-restart(root.instance-code);
+                                            start-clicked => { root.control("start"); }
+                                            stop-clicked => { root.control("stop"); }
+                                            restart-clicked => { root.control("restart"); }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Remove";
+                                            variant: "danger";
+                                            compact: true;
+                                            enabled: root.instance-name != "";
+                                            clicked => { root.remove-instance(root.selected-id); }
+                                        }
+                                    }
+                                }
+
+                                // Compact / Narrow: clean 2-row layout
+                                if root.is-compact: VerticalLayout {
+                                    spacing: Theme.space-6;
+                                    HorizontalLayout {
+                                        spacing: Theme.space-8;
+                                        if root.is-narrow: VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 30px;
+                                                height: 30px;
+                                                border-radius: Theme.shape-sm;
+                                                background: drawer-ta.has-hover ? Theme.surface-container-high : Theme.surface-container-low;
+                                                border-width: Theme.hairline;
+                                                border-color: Theme.outline-variant;
+                                                drawer-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.sidebar-drawer-open = !root.sidebar-drawer-open; }
+                                                }
+                                                IconMenu {
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    size: 16px;
+                                                    icon-color: Theme.on-surface;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.instance-name == "" ? "No instance selected" : root.instance-name;
+                                            color: Theme.on-surface;
+                                            font-size: root.is-narrow ? Theme.title-md : Theme.title-lg;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            ConnectedGroup {
+                                                compact: true;
+                                                can-start: root.instance-name != "" && root.can-start(root.instance-code);
+                                                can-stop: root.instance-name != "" && root.can-stop(root.instance-code);
+                                                can-restart: root.instance-name != "" && root.can-restart(root.instance-code);
+                                                start-clicked => { root.control("start"); }
+                                                stop-clicked => { root.control("stop"); }
+                                                restart-clicked => { root.control("restart"); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            M3Button {
+                                                label: "Remove";
+                                                variant: "danger";
+                                                compact: true;
+                                                enabled: root.instance-name != "";
+                                                clicked => { root.remove-instance(root.selected-id); }
+                                            }
+                                        }
                                     }
                                     if root.instance-name != "": HorizontalLayout {
                                         spacing: Theme.space-6;
-                                        StatusBadge {
-                                            label: root.instance-state;
-                                            code: root.instance-code;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            StatusBadge {
+                                                label: root.instance-state;
+                                                code: root.instance-code;
+                                            }
                                         }
-                                        if root.instance-players != "": TelemetryChip {
-                                            label: root.instance-players + " players";
-                                            accent-color: Theme.secondary;
+                                        if root.instance-players != "": VerticalLayout {
+                                            alignment: center;
+                                            TelemetryChip {
+                                                label: root.instance-players;
+                                                accent-color: Theme.secondary;
+                                            }
                                         }
-                                        if root.instance-version != "": TelemetryChip {
-                                            label: root.instance-version;
-                                            accent-color: Theme.tertiary;
+                                        if root.instance-version != "": VerticalLayout {
+                                            alignment: center;
+                                            TelemetryChip {
+                                                label: root.instance-version;
+                                                accent-color: Theme.tertiary;
+                                            }
                                         }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-
-                                ConnectedGroup {
-                                    y: (parent.height - self.height) / 2;
-                                    can-start: root.instance-name != "" && root.can-start(root.instance-code);
-                                    can-stop: root.instance-name != "" && root.can-stop(root.instance-code);
-                                    can-restart: root.instance-name != "" && root.can-restart(root.instance-code);
-                                    start-clicked => { root.control("start"); }
-                                    stop-clicked => { root.control("stop"); }
-                                    restart-clicked => { root.control("restart"); }
-                                }
-
-                                M3Button {
-                                    y: (parent.height - self.height) / 2;
-                                    label: "Remove";
-                                    variant: "danger";
-                                    compact: true;
-                                    enabled: root.instance-name != "";
-                                    clicked => { root.remove-instance(root.selected-id); }
                                 }
                             }
                         }
@@ -582,6 +730,8 @@ export component App inherits Window {
                             if root.settings-tab == 5: BackupsView {
                                 width: parent.width;
                                 height: parent.height;
+                                is-compact: root.is-compact;
+                                is-narrow: root.is-narrow;
                                 instance-name: root.instance-name;
                                 instance-id: root.selected-id;
                                 trigger-mode <=> root.backup-trigger-mode;
@@ -623,6 +773,7 @@ export component App inherits Window {
                             if root.settings-tab == 6: NodesView {
                                 width: parent.width;
                                 height: parent.height;
+                                is-compact: root.is-compact;
                                 nodes: root.nodes;
                                 new-name <=> root.nodes-new-name;
                                 new-url <=> root.nodes-new-url;
@@ -636,6 +787,7 @@ export component App inherits Window {
                             if root.settings-tab == 7: ThemeStudioView {
                                 width: parent.width;
                                 height: parent.height;
+                                is-compact: root.is-compact;
                                 presets: root.theme-presets;
                                 accents: root.theme-accents;
                                 engine <=> root.theme-engine;
@@ -670,15 +822,17 @@ export component App inherits Window {
                 background: Theme.surface-container-low;
                 border-width: 0px;
                 HorizontalLayout {
-                    padding-left: Theme.space-16;
-                    padding-right: Theme.space-16;
-                    spacing: Theme.space-12;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        y: 10px;
-                        border-radius: Theme.shape-full;
-                        background: root.daemon-ok ? Theme.status-online : Theme.status-crashed;
+                    padding-left: Theme.space-12;
+                    padding-right: Theme.space-12;
+                    spacing: Theme.space-8;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: Theme.shape-full;
+                            background: root.daemon-ok ? Theme.status-online : Theme.status-crashed;
+                        }
                     }
                     Text {
                         text: root.daemon-info;
@@ -686,9 +840,14 @@ export component App inherits Window {
                         font-size: Theme.label-sm;
                         vertical-alignment: center;
                     }
-                    Rectangle { width: Theme.hairline; height: 14px; y: 7px; background: Theme.outline-variant; }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: Theme.hairline; height: 14px; background: Theme.outline-variant; }
+                    }
                     Text {
-                        text: root.ws-live ? "console: connected" : "console: reconnecting";
+                        text: root.is-narrow
+                            ? (root.ws-live ? "ws: live" : "ws: retry")
+                            : (root.ws-live ? "console: connected" : "console: reconnecting");
                         color: root.ws-live ? Theme.on-surface-variant : Theme.status-starting;
                         font-size: Theme.label-sm;
                         vertical-alignment: center;
@@ -701,7 +860,7 @@ export component App inherits Window {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    Text {
+                    if !root.is-narrow: Text {
                         text: "ring " + root.lines.length + "/1000";
                         color: Theme.on-surface-variant;
                         font-family: "Noto Sans Mono";
@@ -709,6 +868,43 @@ export component App inherits Window {
                         vertical-alignment: center;
                     }
                 }
+            }
+        }
+    }
+
+    // Slide-over Sidebar Drawer Overlay (Narrow mode)
+    if root.is-narrow && root.sidebar-drawer-open: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+        TouchArea {
+            clicked => { root.sidebar-drawer-open = false; }
+        }
+        InstanceSidebar {
+            x: 0;
+            y: 0;
+            width: min(244px, parent.width - 56px);
+            height: parent.height;
+            border-width: Theme.hairline;
+            border-color: Theme.outline-variant;
+            nodes: root.nodes;
+            selected-node: root.selected-node;
+            selected-id: root.selected-id;
+            pick-node(id) => {
+                root.pick-node(id);
+                root.sidebar-drawer-open = false;
+            }
+            pick-inst(nid, iid) => {
+                root.pick-inst(nid, iid);
+                root.sidebar-drawer-open = false;
+            }
+            add-node => {
+                root.add-node();
+                root.sidebar-drawer-open = false;
+            }
+            add-instance => {
+                root.add-instance();
+                root.sidebar-drawer-open = false;
             }
         }
     }
@@ -763,14 +959,18 @@ export component App inherits Window {
     }
 
     init => {
+        root.is-compact = root.width < 960px;
+        root.is-narrow = root.width < 680px;
         fs.focus();
     }
 }
 
 export component WizardWindow inherits Window {
     title: "Add instance — Minewrap";
-    min-width: Theme.wiz-min-w;
-    min-height: Theme.wiz-min-h;
+    preferred-width: 720px;
+    preferred-height: 640px;
+    min-width: 460px;
+    min-height: 440px;
     background: Theme.surface;
     default-font-family: "Noto Sans";
     default-font-size: Theme.body-lg;
@@ -817,12 +1017,15 @@ export component WizardWindow inherits Window {
                     font-size: Theme.headline-sm;
                     font-weight: 600;
                     color: Theme.on-surface;
+                    vertical-alignment: center;
                 }
                 Rectangle { horizontal-stretch: 1; }
-                TelemetryChip {
-                    y: (parent.height - self.height) / 2;
-                    label: "Step " + root.wiz-step + " / 4";
-                    accent-color: Theme.primary;
+                VerticalLayout {
+                    alignment: center;
+                    TelemetryChip {
+                        label: "Step " + root.wiz-step + " / 4";
+                        accent-color: Theme.primary;
+                    }
                 }
             }
 
@@ -867,11 +1070,14 @@ export component WizardWindow inherits Window {
                             horizontal-stretch: 1;
                             accepted => { root.submit(); }
                         }
-                        M3Button {
-                            label: "Scan";
-                            variant: "tonal";
-                            enabled: root.wiz-work-dir != "" && !root.wiz-busy;
-                            clicked => { root.scan-workdir(); }
+                        VerticalLayout {
+                            alignment: center;
+                            M3Button {
+                                label: "Scan";
+                                variant: "tonal";
+                                enabled: root.wiz-work-dir != "" && !root.wiz-busy;
+                                clicked => { root.scan-workdir(); }
+                            }
                         }
                     }
                     if root.wiz-scan-note != "": Text {
@@ -925,6 +1131,7 @@ export component WizardWindow inherits Window {
                             width: 130px;
                             accepted => { root.submit(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
                         spacing: Theme.space-8;
@@ -935,6 +1142,7 @@ export component WizardWindow inherits Window {
                             width: 130px;
                             accepted => { root.submit(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
                         spacing: Theme.space-8;
@@ -1020,8 +1228,10 @@ export component WizardWindow inherits Window {
 
 export component NodesWindow inherits Window {
     title: "Nodes — Minewrap";
-    width: 740px;
-    height: 560px;
+    preferred-width: 740px;
+    preferred-height: 560px;
+    min-width: 440px;
+    min-height: 380px;
     background: Theme.surface;
     default-font-family: "Noto Sans";
     default-font-size: Theme.body-lg;
@@ -1047,17 +1257,22 @@ export component NodesWindow inherits Window {
                 color: Theme.on-surface;
                 font-size: Theme.headline-sm;
                 font-weight: 600;
+                vertical-alignment: center;
             }
             Rectangle { horizontal-stretch: 1; }
-            M3Button {
-                label: "Close";
-                variant: "outlined";
-                clicked => { root.hide(); }
+            VerticalLayout {
+                alignment: center;
+                M3Button {
+                    label: "Close";
+                    variant: "outlined";
+                    clicked => { root.hide(); }
+                }
             }
         }
 
         NodesView {
             vertical-stretch: 1;
+            is-compact: root.width < 600px;
             nodes: root.nodes;
             new-name <=> root.new-name;
             new-url <=> root.new-url;

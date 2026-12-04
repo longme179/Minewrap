@@ -10,6 +10,7 @@ import { StatusBadge } from "../components/m3_badges.slint";
 
 export component NodesView inherits VerticalLayout {
     in property <[NodeRow]> nodes: [];
+    in property <bool> is-compact: false;
     in-out property <string> new-name: "";
     in-out property <string> new-url: "";
     in-out property <string> new-token: "";
@@ -27,12 +28,14 @@ export component NodesView inherits VerticalLayout {
             spacing: Theme.space-6;
             padding-right: Theme.space-8;
             for node in root.nodes: TonalCard {
-                height: 50px;
+                min-height: 50px;
                 HorizontalLayout {
                     padding-left: Theme.space-12;
                     padding-right: Theme.space-12;
+                    padding-top: Theme.space-8;
+                    padding-bottom: Theme.space-8;
                     spacing: Theme.space-10;
-                    Text {
+                    if !root.is-compact: Text {
                         text: node.name;
                         color: Theme.on-surface;
                         font-size: Theme.body-lg;
@@ -41,7 +44,7 @@ export component NodesView inherits VerticalLayout {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Text {
+                    if !root.is-compact: Text {
                         text: node.url;
                         color: Theme.on-surface-variant;
                         font-family: "Noto Sans Mono";
@@ -50,26 +53,51 @@ export component NodesView inherits VerticalLayout {
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    StatusBadge {
-                        y: (parent.height - self.height) / 2;
-                        label: node.state;
-                        code: node.code;
+                    if root.is-compact: VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: node.name;
+                            color: Theme.on-surface;
+                            font-size: Theme.body-lg;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: node.url;
+                            color: Theme.on-surface-variant;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.label-sm;
+                            overflow: elide;
+                        }
                     }
-                    M3Button {
-                        y: (parent.height - self.height) / 2;
-                        label: "Retry";
-                        variant: "tonal";
-                        compact: true;
-                        enabled: node.code != 0;
-                        clicked => { root.retry-node(node.id); }
+                    VerticalLayout {
+                        alignment: center;
+                        StatusBadge {
+                            label: node.state;
+                            code: node.code;
+                        }
                     }
-                    M3Button {
-                        y: (parent.height - self.height) / 2;
-                        label: "Remove";
-                        variant: "danger";
-                        compact: true;
-                        enabled: !node.is_local;
-                        clicked => { root.remove-node(node.id); }
+                    VerticalLayout {
+                        alignment: center;
+                        M3Button {
+                            label: "Retry";
+                            variant: "tonal";
+                            compact: true;
+                            enabled: node.code != 0;
+                            clicked => { root.retry-node(node.id); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        M3Button {
+                            label: "Remove";
+                            variant: "danger";
+                            compact: true;
+                            enabled: !node.is_local;
+                            clicked => { root.remove-node(node.id); }
+                        }
                     }
                 }
             }

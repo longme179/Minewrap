@@ -1,5 +1,16 @@
 # Release notes
 
+## v1.12.1
+
+- **UI Alignment & Contrast Polish (`minewrap-gui`).**
+  - Centered all fixed-height icons (`▶`, `■`, `↻`, `☰`, chevrons), status dots, `M3Switch` tracks, `M3Checkbox` boxes, `ConnectedGroup`, `Remove`, and `TelemetryChip`s vertically inside `HorizontalLayout`s via `VerticalLayout { alignment: center; ... }`.
+  - Removed Top App Bar border clipping on `ConnectedGroup`, unified `StatusBadge`/`TelemetryChip` (`24px`) and `ConnectedGroup`/`M3Button` (`34px`) heights, and removed double-counted horizontal padding.
+  - Fixed invisible disabled `M3Button` / `ConnectedSegment` contrast on `TonalCard` and fixed the duplicate `"players"` label (`1/20 players players` → `1/20 players`).
+  - Aligned `theme.slint` type scale to logical `px` (fixing the 25% `pt`→`px` shrink) and improved status-bar / placeholder contrast.
+- **Dynamic Window Sizing & Responsive Niri WM Layout (`minewrap-gui`).**
+  - Replaced hard-locked `Window` `width`/`height` on `App`, `NodesWindow`, and `WizardWindow` with `preferred-*` and `min-*` (`520×440` on `App`) so tiling WMs like Niri resize the window dynamically (`1240×1000`, `936×1000`, `612×1000`).
+  - Added `is-compact` (`< 960px`) and `is-narrow` (`< 680px`) responsive breakpoints: 2-row Top App Bar, compact `ConnectedGroup`, collapsed `NavRail`, slide-over sidebar drawer (`☰`) on narrow tiles, and fluid `Backups`, `Nodes`, `Mods`, `Console`, and `Theme Studio` layouts.
+
 ## v1.12.0
 
 - **Native Server Backup & Restore (`minewrap-core`, `minewrapd`, `minewrap-remote`, `minewrap-gui`).**

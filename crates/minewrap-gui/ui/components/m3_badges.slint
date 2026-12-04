@@ -6,9 +6,9 @@ export component StatusBadge inherits Rectangle {
     in property <string> label: "";
     in property <int> code: 6;
 
-    height: 22px;
-    width: row.preferred-width + Theme.space-16;
-    border-radius: Theme.shape-full;
+    height: 24px;
+    width: row.preferred-width;
+    border-radius: 12px;
     background: Theme.surface-container-high;
     border-width: Theme.hairline;
     border-color: Theme.outline-variant;
@@ -18,12 +18,15 @@ export component StatusBadge inherits Rectangle {
         padding-right: Theme.space-8;
         spacing: Theme.space-6;
         alignment: center;
-        Rectangle {
-            width: 8px;
-            height: 8px;
-            border-radius: Theme.shape-full;
-            background: Theme.state-color(root.code);
-            animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: Theme.shape-full;
+                background: Theme.state-color(root.code);
+                animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+            }
         }
         Text {
             text: root.label;
@@ -39,9 +42,9 @@ export component TelemetryChip inherits Rectangle {
     in property <string> label: "";
     in property <color> accent-color: Theme.on-surface-variant;
 
-    height: 22px;
+    height: 24px;
     width: txt.preferred-width + Theme.space-16;
-    border-radius: Theme.shape-full;
+    border-radius: 12px;
     background: Theme.surface-container;
     border-width: Theme.hairline;
     border-color: Theme.outline-variant;

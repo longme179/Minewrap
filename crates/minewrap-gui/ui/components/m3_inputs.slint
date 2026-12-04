@@ -17,6 +17,7 @@ export component M3TextField inherits Rectangle {
     callback key-pressed(KeyEvent) -> EventResult;
 
     height: 34px;
+    min-width: 0px;
     border-radius: Theme.shape-sm;
     background: Theme.surface-container-low;
     border-width: ti.has-focus ? 2px : Theme.hairline;
@@ -33,7 +34,6 @@ export component M3TextField inherits Rectangle {
         height: parent.height;
         text: root.placeholder-text;
         color: Theme.on-surface-variant;
-        opacity: 0.7;
         font-family: root.font-family;
         font-size: root.font-size;
         vertical-alignment: center;
@@ -69,6 +69,7 @@ export component M3TextArea inherits Rectangle {
     callback edited(string);
 
     min-height: 90px;
+    min-width: 0px;
     border-radius: Theme.shape-sm;
     background: Theme.surface-container-lowest;
     border-width: ti.has-focus ? 2px : Theme.hairline;
@@ -110,31 +111,34 @@ export component M3Switch inherits HorizontalLayout {
     spacing: Theme.space-10;
     height: 30px;
 
-    track := Rectangle {
-        width: 48px;
-        height: 26px;
-        border-radius: Theme.shape-full;
-        background: root.checked ? Theme.primary : Theme.surface-container-highest;
-        border-width: root.checked ? 0px : Theme.hairline;
-        border-color: Theme.outline;
-        animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
-
-        thumb := Rectangle {
-            width: root.checked ? 20px : 16px;
-            height: root.checked ? 20px : 16px;
-            x: root.checked ? (parent.width - self.width - 3px) : 4px;
-            y: (parent.height - self.height) / 2;
+    VerticalLayout {
+        alignment: center;
+        track := Rectangle {
+            width: 48px;
+            height: 26px;
             border-radius: Theme.shape-full;
-            background: root.checked ? Theme.on-primary : Theme.outline;
-            animate x, width, height { duration: Theme.anim-fast; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
-        }
+            background: root.checked ? Theme.primary : Theme.surface-container-highest;
+            border-width: root.checked ? 0px : Theme.hairline;
+            border-color: Theme.outline;
+            animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
 
-        TouchArea {
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => {
-                if (root.enabled) {
-                    root.checked = !root.checked;
-                    root.toggled(root.checked);
+            thumb := Rectangle {
+                width: root.checked ? 20px : 16px;
+                height: root.checked ? 20px : 16px;
+                x: root.checked ? (parent.width - self.width - 3px) : 4px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Theme.shape-full;
+                background: root.checked ? Theme.on-primary : Theme.outline;
+                animate x, width, height { duration: Theme.anim-fast; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+            }
+
+            TouchArea {
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    if (root.enabled) {
+                        root.checked = !root.checked;
+                        root.toggled(root.checked);
+                    }
                 }
             }
         }
@@ -166,29 +170,31 @@ export component M3Checkbox inherits HorizontalLayout {
     spacing: Theme.space-8;
     height: 28px;
 
-    box := Rectangle {
-        width: 18px;
-        height: 18px;
-        y: (parent.height - self.height) / 2;
-        border-radius: Theme.shape-xs;
-        background: root.checked ? Theme.primary : transparent;
-        border-width: root.checked ? 0px : 2px;
-        border-color: root.enabled ? Theme.outline : Theme.outline-variant;
-        animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    VerticalLayout {
+        alignment: center;
+        box := Rectangle {
+            width: 18px;
+            height: 18px;
+            border-radius: Theme.shape-xs;
+            background: root.checked ? Theme.primary : transparent;
+            border-width: root.checked ? 0px : 2px;
+            border-color: root.enabled ? Theme.outline : Theme.outline-variant;
+            animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
 
-        if root.checked: IconCheck {
-            x: 2px;
-            y: 2px;
-            size: 14px;
-            icon-color: Theme.on-primary;
-        }
+            if root.checked: IconCheck {
+                x: 2px;
+                y: 2px;
+                size: 14px;
+                icon-color: Theme.on-primary;
+            }
 
-        TouchArea {
-            mouse-cursor: root.enabled ? pointer : default;
-            clicked => {
-                if (root.enabled) {
-                    root.checked = !root.checked;
-                    root.toggled(root.checked);
+            TouchArea {
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    if (root.enabled) {
+                        root.checked = !root.checked;
+                        root.toggled(root.checked);
+                    }
                 }
             }
         }
@@ -218,6 +224,7 @@ export component M3Select inherits Rectangle {
     callback selected(string);
 
     height: 34px;
+    min-width: 0px;
     border-radius: Theme.shape-sm;
     background: Theme.surface-container-low;
     border-width: Theme.hairline;
@@ -236,10 +243,12 @@ export component M3Select inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        IconChevronDown {
-            y: (parent.height - self.height) / 2;
-            size: 16px;
-            icon-color: Theme.on-surface-variant;
+        VerticalLayout {
+            alignment: center;
+            IconChevronDown {
+                size: 16px;
+                icon-color: Theme.on-surface-variant;
+            }
         }
     }
 

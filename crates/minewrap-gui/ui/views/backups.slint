@@ -12,6 +12,8 @@ import { TelemetryChip } from "../components/m3_badges.slint";
 export component BackupsView inherits VerticalLayout {
     in property <string> instance-name: "";
     in property <string> instance-id: "";
+    in property <bool> is-compact: false;
+    in property <bool> is-narrow: false;
 
     // Trigger bar state
     in-out property <string> trigger-mode: "world";
@@ -68,15 +70,19 @@ export component BackupsView inherits VerticalLayout {
             font-weight: 600;
             vertical-alignment: center;
         }
-        if root.instance-name != "": TelemetryChip {
-            y: (parent.height - self.height) / 2;
-            label: root.instance-name;
-            accent-color: Theme.primary;
+        if root.instance-name != "": VerticalLayout {
+            alignment: center;
+            TelemetryChip {
+                label: root.instance-name;
+                accent-color: Theme.primary;
+            }
         }
-        if root.summary != "": TelemetryChip {
-            y: (parent.height - self.height) / 2;
-            label: root.summary;
-            accent-color: Theme.on-surface-variant;
+        if root.summary != "" && !root.is-narrow: VerticalLayout {
+            alignment: center;
+            TelemetryChip {
+                label: root.summary;
+                accent-color: Theme.on-surface-variant;
+            }
         }
         Rectangle { horizontal-stretch: 1; }
         if root.loading: Text {
@@ -85,12 +91,15 @@ export component BackupsView inherits VerticalLayout {
             font-size: Theme.body-md;
             vertical-alignment: center;
         }
-        M3Button {
-            label: "Refresh";
-            variant: "outlined";
-            compact: true;
-            enabled: root.instance-id != "" && !root.loading;
-            clicked => { root.refresh-backups(); }
+        VerticalLayout {
+            alignment: center;
+            M3Button {
+                label: "Refresh";
+                variant: "outlined";
+                compact: true;
+                enabled: root.instance-id != "" && !root.loading;
+                clicked => { root.refresh-backups(); }
+            }
         }
     }
 
@@ -99,7 +108,7 @@ export component BackupsView inherits VerticalLayout {
         VerticalLayout {
             padding: Theme.space-12;
             spacing: Theme.space-8;
-            HorizontalLayout {
+            if !root.is-compact: HorizontalLayout {
                 spacing: Theme.space-8;
                 VerticalLayout {
                     spacing: Theme.space-4;
@@ -169,6 +178,80 @@ export component BackupsView inherits VerticalLayout {
                     }
                 }
             }
+            if root.is-compact: VerticalLayout {
+                spacing: Theme.space-8;
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    VerticalLayout {
+                        spacing: Theme.space-4;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Mode";
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.label-sm;
+                        }
+                        M3Select {
+                            model: ["world", "full"];
+                            current-value <=> root.trigger-mode;
+                            enabled: root.instance-id != "" && !root.busy;
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: Theme.space-4;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Engine";
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.label-sm;
+                        }
+                        M3Select {
+                            model: ["tar_zst", "tar_gz", "restic", "kopia"];
+                            current-value <=> root.trigger-engine;
+                            enabled: root.instance-id != "" && !root.busy;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        M3TextField {
+                            min-width: 80px;
+                            text <=> root.trigger-tag;
+                            placeholder-text: "Tag (optional)";
+                            enabled: root.instance-id != "" && !root.busy;
+                            accepted(_) => {
+                                if (root.instance-id != "" && !root.busy) {
+                                    root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        M3Button {
+                            label: "Backup";
+                            variant: "filled";
+                            compact: true;
+                            enabled: root.instance-id != "" && !root.busy;
+                            clicked => {
+                                root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        M3Button {
+                            label: "Prune";
+                            variant: "outlined";
+                            compact: true;
+                            enabled: root.instance-id != "" && !root.busy;
+                            clicked => { root.prune-backups(); }
+                        }
+                    }
+                }
+            }
             if root.status-text != "": Text {
                 text: root.status-text;
                 color: Theme.on-surface-variant;
@@ -188,10 +271,12 @@ export component BackupsView inherits VerticalLayout {
             spacing: Theme.space-8;
             HorizontalLayout {
                 spacing: Theme.space-8;
-                TelemetryChip {
-                    y: (parent.height - self.height) / 2;
-                    label: root.progress-phase;
-                    accent-color: Theme.primary;
+                VerticalLayout {
+                    alignment: center;
+                    TelemetryChip {
+                        label: root.progress-phase;
+                        accent-color: Theme.primary;
+                    }
                 }
                 if root.progress-bytes != "": Text {
                     text: root.progress-bytes;
@@ -229,159 +314,426 @@ export component BackupsView inherits VerticalLayout {
     }
 
     // ---- Main Content: Backup List + Manifest Inspector Drawer ----
-    HorizontalLayout {
+    Rectangle {
         vertical-stretch: 1;
-        spacing: Theme.space-12;
 
-        // Backup list
-        ScrollView {
-            horizontal-stretch: 1;
-            VerticalLayout {
-                spacing: Theme.space-8;
-                padding-right: Theme.space-8;
+        HorizontalLayout {
+            width: parent.width;
+            height: parent.height;
+            spacing: Theme.space-12;
 
-                if root.instance-id == "": TonalCard {
-                    VerticalLayout {
-                        padding: Theme.space-24;
-                        Text {
-                            text: "Select an instance from the sidebar to view and manage its backups.";
-                            color: Theme.on-surface-variant;
-                            font-size: Theme.body-lg;
-                            wrap: word-wrap;
+            // Backup list
+            ScrollView {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    spacing: Theme.space-8;
+                    padding-right: Theme.space-8;
+
+                    if root.instance-id == "": TonalCard {
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            Text {
+                                text: "Select an instance from the sidebar to view and manage its backups.";
+                                color: Theme.on-surface-variant;
+                                font-size: Theme.body-lg;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.instance-id != "" && root.backups.length == 0 && !root.loading: TonalCard {
+                        VerticalLayout {
+                            padding: Theme.space-24;
+                            spacing: Theme.space-6;
+                            Text {
+                                text: "No backups yet";
+                                color: Theme.on-surface;
+                                font-size: Theme.title-md;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Click \"Backup Now\" above to create the first snapshot for this instance.";
+                                color: Theme.on-surface-variant;
+                                font-size: Theme.body-md;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    for b in root.backups: TonalCard {
+                        background: root.selected-backup-id == b.id
+                            ? Theme.surface-container-high
+                            : Theme.surface-container;
+                        border-color: root.selected-backup-id == b.id
+                            ? Theme.primary
+                            : Theme.outline-variant;
+
+                        VerticalLayout {
+                            padding: Theme.space-12;
+                            spacing: Theme.space-8;
+
+                            // Top row: timestamp + badges (single row on wide)
+                            if !root.is-compact: HorizontalLayout {
+                                spacing: Theme.space-6;
+                                Text {
+                                    text: b.created-at;
+                                    color: Theme.on-surface;
+                                    font-family: "Noto Sans Mono";
+                                    font-size: Theme.body-lg;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    TelemetryChip { label: b.mode; accent-color: Theme.primary; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    TelemetryChip { label: b.engine; accent-color: Theme.secondary; }
+                                }
+                                if b.tag != "": VerticalLayout {
+                                    alignment: center;
+                                    TelemetryChip { label: "#" + b.tag; accent-color: Theme.tertiary; }
+                                }
+                                if b.pinned: VerticalLayout {
+                                    alignment: center;
+                                    TelemetryChip { label: "pinned"; accent-color: Theme.status-online; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    TelemetryChip {
+                                        label: b.verified ? "verified" : "unverified";
+                                        accent-color: b.verified ? Theme.status-online : Theme.on-surface-variant;
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: b.size-label + " · " + b.file-count + " files";
+                                    color: Theme.on-surface-variant;
+                                    font-family: "Noto Sans Mono";
+                                    font-size: Theme.body-md;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // Top row (stacked on compact/narrow)
+                            if root.is-compact: VerticalLayout {
+                                spacing: Theme.space-6;
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    Text {
+                                        text: b.created-at;
+                                        color: Theme.on-surface;
+                                        font-family: "Noto Sans Mono";
+                                        font-size: Theme.body-lg;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: b.size-label + " · " + b.file-count + " files";
+                                        color: Theme.on-surface-variant;
+                                        font-family: "Noto Sans Mono";
+                                        font-size: Theme.label-sm;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TelemetryChip { label: b.mode; accent-color: Theme.primary; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TelemetryChip { label: b.engine; accent-color: Theme.secondary; }
+                                    }
+                                    if b.tag != "": VerticalLayout {
+                                        alignment: center;
+                                        TelemetryChip { label: "#" + b.tag; accent-color: Theme.tertiary; }
+                                    }
+                                    if b.pinned: VerticalLayout {
+                                        alignment: center;
+                                        TelemetryChip { label: "pinned"; accent-color: Theme.status-online; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        TelemetryChip {
+                                            label: b.verified ? "verified" : "unverified";
+                                            accent-color: b.verified ? Theme.status-online : Theme.on-surface-variant;
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+
+                            // Bottom row: SHA-256 snippet + action buttons (single row on wide)
+                            if !root.is-compact: HorizontalLayout {
+                                spacing: Theme.space-6;
+                                Text {
+                                    text: "sha256: " + b.sha256-short + " · " + b.trigger;
+                                    color: Theme.on-surface-variant;
+                                    font-family: "Noto Sans Mono";
+                                    font-size: Theme.label-sm;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: b.pinned ? "Unpin" : "Pin";
+                                        variant: "tonal";
+                                        active: b.pinned;
+                                        compact: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.toggle-pin(b.id, b.pinned); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: "Verify";
+                                        variant: "outlined";
+                                        compact: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.verify-backup(b.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: "Download";
+                                        variant: "outlined";
+                                        compact: true;
+                                        clicked => { root.download-backup(b.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: "Manifest";
+                                        variant: "outlined";
+                                        compact: true;
+                                        active: root.manifest-open && root.manifest-id == b.id;
+                                        clicked => { root.inspect-manifest(b.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: "Restore";
+                                        variant: "tonal";
+                                        compact: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.request-restore(b.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    M3Button {
+                                        label: "Delete";
+                                        variant: "danger";
+                                        compact: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.request-delete(b.id, b.pinned); }
+                                    }
+                                }
+                            }
+
+                            // Bottom row (stacked on compact/narrow)
+                            if root.is-compact: VerticalLayout {
+                                spacing: Theme.space-6;
+                                Text {
+                                    text: "sha256: " + b.sha256-short + " · " + b.trigger;
+                                    color: Theme.on-surface-variant;
+                                    font-family: "Noto Sans Mono";
+                                    font-size: Theme.label-sm;
+                                    overflow: elide;
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: b.pinned ? "Unpin" : "Pin";
+                                            variant: "tonal";
+                                            active: b.pinned;
+                                            compact: true;
+                                            enabled: !root.busy;
+                                            clicked => { root.toggle-pin(b.id, b.pinned); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Verify";
+                                            variant: "outlined";
+                                            compact: true;
+                                            enabled: !root.busy;
+                                            clicked => { root.verify-backup(b.id); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Download";
+                                            variant: "outlined";
+                                            compact: true;
+                                            clicked => { root.download-backup(b.id); }
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-6;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Manifest";
+                                            variant: "outlined";
+                                            compact: true;
+                                            active: root.manifest-open && root.manifest-id == b.id;
+                                            clicked => { root.inspect-manifest(b.id); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Restore";
+                                            variant: "tonal";
+                                            compact: true;
+                                            enabled: !root.busy;
+                                            clicked => { root.request-restore(b.id); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        M3Button {
+                                            label: "Delete";
+                                            variant: "danger";
+                                            compact: true;
+                                            enabled: !root.busy;
+                                            clicked => { root.request-delete(b.id, b.pinned); }
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
                         }
                     }
                 }
+            }
 
-                if root.instance-id != "" && root.backups.length == 0 && !root.loading: TonalCard {
-                    VerticalLayout {
-                        padding: Theme.space-24;
-                        spacing: Theme.space-6;
+            // Manifest Inspector Drawer (side-by-side on wide)
+            if root.manifest-open && !root.is-compact: TonalCard {
+                width: 330px;
+                background: Theme.surface-container-high;
+                VerticalLayout {
+                    padding: Theme.space-12;
+                    spacing: Theme.space-8;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
                         Text {
-                            text: "No backups yet";
+                            text: "Manifest";
                             color: Theme.on-surface;
                             font-size: Theme.title-md;
                             font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            M3Button {
+                                label: "Close";
+                                variant: "text";
+                                compact: true;
+                                clicked => { root.close-manifest(); }
+                            }
+                        }
+                    }
+
+                    if root.manifest-loading: Text {
+                        text: "Loading manifest…";
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.body-md;
+                    }
+
+                    if !root.manifest-loading: VerticalLayout {
+                        spacing: Theme.space-6;
+                        vertical-stretch: 1;
+
+                        Text {
+                            text: "ID: " + root.manifest-id;
+                            color: Theme.on-surface;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.label-sm;
+                            overflow: elide;
                         }
                         Text {
-                            text: "Click \"Backup Now\" above to create the first snapshot for this instance.";
+                            text: "Worlds: " + (root.manifest-worlds == "" ? "—" : root.manifest-worlds);
                             color: Theme.on-surface-variant;
                             font-size: Theme.body-md;
                             wrap: word-wrap;
                         }
-                    }
-                }
-
-                for b in root.backups: TonalCard {
-                    background: root.selected-backup-id == b.id
-                        ? Theme.surface-container-high
-                        : Theme.surface-container;
-                    border-color: root.selected-backup-id == b.id
-                        ? Theme.primary
-                        : Theme.outline-variant;
-
-                    VerticalLayout {
-                        padding: Theme.space-12;
-                        spacing: Theme.space-8;
-
-                        // Top row: timestamp + badges
-                        HorizontalLayout {
-                            spacing: Theme.space-6;
-                            Text {
-                                text: b.created-at;
-                                color: Theme.on-surface;
-                                font-family: "Noto Sans Mono";
-                                font-size: Theme.body-lg;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                            }
-                            TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: b.mode;
-                                accent-color: Theme.primary;
-                            }
-                            TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: b.engine;
-                                accent-color: Theme.secondary;
-                            }
-                            if b.tag != "": TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: "#" + b.tag;
-                                accent-color: Theme.tertiary;
-                            }
-                            if b.pinned: TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: "pinned";
-                                accent-color: Theme.status-online;
-                            }
-                            TelemetryChip {
-                                y: (parent.height - self.height) / 2;
-                                label: b.verified ? "verified" : "unverified";
-                                accent-color: b.verified ? Theme.status-online : Theme.on-surface-variant;
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: b.size-label + " · " + b.file-count + " files";
-                                color: Theme.on-surface-variant;
-                                font-family: "Noto Sans Mono";
-                                font-size: Theme.body-md;
-                                vertical-alignment: center;
-                            }
+                        Text {
+                            text: "SHA-256: " + root.manifest-sha256;
+                            color: Theme.on-surface-variant;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.label-sm;
+                            wrap: word-wrap;
                         }
-
-                        // Bottom row: SHA-256 snippet + action buttons
-                        HorizontalLayout {
-                            spacing: Theme.space-6;
-                            Text {
-                                text: "sha256: " + b.sha256-short + " · " + b.trigger;
-                                color: Theme.on-surface-variant;
-                                font-family: "Noto Sans Mono";
-                                font-size: Theme.label-sm;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                            M3Button {
-                                label: b.pinned ? "Unpin" : "Pin";
-                                variant: "tonal";
-                                active: b.pinned;
-                                compact: true;
-                                enabled: !root.busy;
-                                clicked => { root.toggle-pin(b.id, b.pinned); }
-                            }
-                            M3Button {
-                                label: "Verify";
-                                variant: "outlined";
-                                compact: true;
-                                enabled: !root.busy;
-                                clicked => { root.verify-backup(b.id); }
-                            }
-                            M3Button {
-                                label: "Download";
-                                variant: "outlined";
-                                compact: true;
-                                clicked => { root.download-backup(b.id); }
-                            }
-                            M3Button {
-                                label: "Manifest";
-                                variant: "outlined";
-                                compact: true;
-                                active: root.manifest-open && root.manifest-id == b.id;
-                                clicked => { root.inspect-manifest(b.id); }
-                            }
-                            M3Button {
-                                label: "Restore";
-                                variant: "tonal";
-                                compact: true;
-                                enabled: !root.busy;
-                                clicked => { root.request-restore(b.id); }
-                            }
-                            M3Button {
-                                label: "Delete";
-                                variant: "danger";
-                                compact: true;
-                                enabled: !root.busy;
-                                clicked => { root.request-delete(b.id, b.pinned); }
+                        if root.manifest-remotes != "": Text {
+                            text: "Remotes: " + root.manifest-remotes;
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.body-md;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Mods / Plugins (" + root.manifest-mod-count + ")";
+                            color: Theme.on-surface;
+                            font-size: Theme.label-lg;
+                            font-weight: 600;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: Theme.space-4;
+                                if root.manifest-mods.length == 0: Text {
+                                    text: "No mod/plugin hashes recorded.";
+                                    color: Theme.on-surface-variant;
+                                    font-size: Theme.body-md;
+                                }
+                                for mh in root.manifest-mods: Rectangle {
+                                    height: 38px;
+                                    border-radius: Theme.shape-xs;
+                                    background: Theme.surface-container;
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-8;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-6;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: mh.filename;
+                                                color: Theme.on-surface;
+                                                font-family: "Noto Sans Mono";
+                                                font-size: Theme.label-sm;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: mh.sha256-short + " · " + mh.size-label;
+                                                color: Theme.on-surface-variant;
+                                                font-family: "Noto Sans Mono";
+                                                font-size: Theme.label-sm;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -389,107 +741,121 @@ export component BackupsView inherits VerticalLayout {
             }
         }
 
-        // Manifest Inspector Drawer
-        if root.manifest-open: TonalCard {
-            width: 330px;
-            background: Theme.surface-container-high;
-            VerticalLayout {
-                padding: Theme.space-12;
-                spacing: Theme.space-8;
+        // Manifest Inspector Drawer (overlay on compact/narrow)
+        if root.manifest-open && root.is-compact: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Theme.scrim;
+            TouchArea { clicked => { root.close-manifest(); } }
 
-                HorizontalLayout {
+            TonalCard {
+                x: parent.width - self.width;
+                y: 0;
+                width: min(330px, parent.width);
+                height: parent.height;
+                background: Theme.surface-container-high;
+                TouchArea { clicked => {} }
+                VerticalLayout {
+                    padding: Theme.space-12;
                     spacing: Theme.space-8;
-                    Text {
-                        text: "Manifest";
-                        color: Theme.on-surface;
-                        font-size: Theme.title-md;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    M3Button {
-                        label: "Close";
-                        variant: "text";
-                        compact: true;
-                        clicked => { root.close-manifest(); }
-                    }
-                }
 
-                if root.manifest-loading: Text {
-                    text: "Loading manifest…";
-                    color: Theme.on-surface-variant;
-                    font-size: Theme.body-md;
-                }
-
-                if !root.manifest-loading: VerticalLayout {
-                    spacing: Theme.space-6;
-                    vertical-stretch: 1;
-
-                    Text {
-                        text: "ID: " + root.manifest-id;
-                        color: Theme.on-surface;
-                        font-family: "Noto Sans Mono";
-                        font-size: Theme.label-sm;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: "Worlds: " + (root.manifest-worlds == "" ? "—" : root.manifest-worlds);
-                        color: Theme.on-surface-variant;
-                        font-size: Theme.body-md;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "SHA-256: " + root.manifest-sha256;
-                        color: Theme.on-surface-variant;
-                        font-family: "Noto Sans Mono";
-                        font-size: Theme.label-sm;
-                        wrap: word-wrap;
-                    }
-                    if root.manifest-remotes != "": Text {
-                        text: "Remotes: " + root.manifest-remotes;
-                        color: Theme.on-surface-variant;
-                        font-size: Theme.body-md;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "Mods / Plugins (" + root.manifest-mod-count + ")";
-                        color: Theme.on-surface;
-                        font-size: Theme.label-lg;
-                        font-weight: 600;
-                    }
-                    ScrollView {
-                        vertical-stretch: 1;
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text {
+                            text: "Manifest";
+                            color: Theme.on-surface;
+                            font-size: Theme.title-md;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
                         VerticalLayout {
-                            spacing: Theme.space-4;
-                            if root.manifest-mods.length == 0: Text {
-                                text: "No mod/plugin hashes recorded.";
-                                color: Theme.on-surface-variant;
-                                font-size: Theme.body-md;
+                            alignment: center;
+                            M3Button {
+                                label: "Close";
+                                variant: "text";
+                                compact: true;
+                                clicked => { root.close-manifest(); }
                             }
-                            for mh in root.manifest-mods: Rectangle {
-                                height: 38px;
-                                border-radius: Theme.shape-xs;
-                                background: Theme.surface-container;
-                                HorizontalLayout {
-                                    padding-left: Theme.space-8;
-                                    padding-right: Theme.space-8;
-                                    spacing: Theme.space-6;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 1;
-                                        Text {
-                                            text: mh.filename;
-                                            color: Theme.on-surface;
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.label-sm;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: mh.sha256-short + " · " + mh.size-label;
-                                            color: Theme.on-surface-variant;
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.label-sm;
-                                            overflow: elide;
+                        }
+                    }
+
+                    if root.manifest-loading: Text {
+                        text: "Loading manifest…";
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.body-md;
+                    }
+
+                    if !root.manifest-loading: VerticalLayout {
+                        spacing: Theme.space-6;
+                        vertical-stretch: 1;
+
+                        Text {
+                            text: "ID: " + root.manifest-id;
+                            color: Theme.on-surface;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.label-sm;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "Worlds: " + (root.manifest-worlds == "" ? "—" : root.manifest-worlds);
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.body-md;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "SHA-256: " + root.manifest-sha256;
+                            color: Theme.on-surface-variant;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.label-sm;
+                            wrap: word-wrap;
+                        }
+                        if root.manifest-remotes != "": Text {
+                            text: "Remotes: " + root.manifest-remotes;
+                            color: Theme.on-surface-variant;
+                            font-size: Theme.body-md;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Mods / Plugins (" + root.manifest-mod-count + ")";
+                            color: Theme.on-surface;
+                            font-size: Theme.label-lg;
+                            font-weight: 600;
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: Theme.space-4;
+                                if root.manifest-mods.length == 0: Text {
+                                    text: "No mod/plugin hashes recorded.";
+                                    color: Theme.on-surface-variant;
+                                    font-size: Theme.body-md;
+                                }
+                                for mh in root.manifest-mods: Rectangle {
+                                    height: 38px;
+                                    border-radius: Theme.shape-xs;
+                                    background: Theme.surface-container;
+                                    HorizontalLayout {
+                                        padding-left: Theme.space-8;
+                                        padding-right: Theme.space-8;
+                                        spacing: Theme.space-6;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: mh.filename;
+                                                color: Theme.on-surface;
+                                                font-family: "Noto Sans Mono";
+                                                font-size: Theme.label-sm;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: mh.sha256-short + " · " + mh.size-label;
+                                                color: Theme.on-surface-variant;
+                                                font-family: "Noto Sans Mono";
+                                                font-size: Theme.label-sm;
+                                                overflow: elide;
+                                            }
                                         }
                                     }
                                 }
@@ -534,8 +900,8 @@ export component RestoreConfirmDialog inherits Rectangle {
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 480px;
-        height: 310px;
+        width: min(480px, parent.width - 32px);
+        height: 320px;
         background: Theme.surface-container-high;
         border-radius: Theme.shape-xl;
         border-width: Theme.hairline;

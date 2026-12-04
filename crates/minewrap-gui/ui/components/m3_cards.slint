@@ -35,11 +35,14 @@ export component InstanceRow inherits Rectangle {
         padding-left: Theme.space-10;
         padding-right: Theme.space-10;
         spacing: Theme.space-8;
-        Rectangle {
-            width: 8px;
-            height: 8px;
-            border-radius: Theme.shape-full;
-            background: Theme.state-color(root.code);
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: Theme.shape-full;
+                background: Theme.state-color(root.code);
+            }
         }
         VerticalLayout {
             alignment: center;
@@ -97,7 +100,7 @@ export component ConfirmDialog inherits Rectangle {
     Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 420px;
+        width: min(420px, parent.width - 32px);
         height: 200px;
         background: Theme.surface-container-high;
         border-radius: Theme.shape-xl;

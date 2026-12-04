@@ -67,20 +67,24 @@ component NavItem inherits Rectangle {
 export component NavRail inherits Rectangle {
     in property <int> active-tab: 0;
     in-out property <bool> expanded: false;
+    in property <bool> compact: false;
+    in property <bool> narrow: false;
     callback navigate(int);
 
-    width: root.expanded ? 200px : 76px;
+    private property <bool> is-expanded: root.expanded && !root.compact && !root.narrow;
+
+    width: root.narrow ? 56px : (root.compact ? 64px : (root.expanded ? 200px : 76px));
     background: Theme.surface-container-low;
     border-width: 0px;
     animate width { duration: Theme.anim-med; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
 
     VerticalLayout {
-        padding: Theme.space-8;
+        padding: root.narrow ? Theme.space-4 : Theme.space-8;
         spacing: Theme.space-4;
 
         // Expand/collapse toggle
-        Rectangle {
-            height: 36px;
+        if !root.compact && !root.narrow: Rectangle {
+            height: 38px;
             border-radius: Theme.shape-md;
             background: toggle-ta.has-hover ? Theme.surface-container : transparent;
             toggle-ta := TouchArea {
@@ -88,11 +92,15 @@ export component NavRail inherits Rectangle {
                 clicked => { root.expanded = !root.expanded; }
             }
             HorizontalLayout {
-                alignment: root.expanded ? start : center;
-                padding-left: root.expanded ? Theme.space-12 : 0px;
-                spacing: Theme.space-12;
-                IconMenu { icon-color: Theme.on-surface-variant; }
-                if root.expanded: Text {
+                alignment: root.is-expanded ? start : center;
+                padding-left: root.is-expanded ? Theme.space-12 : 0px;
+                padding-right: root.is-expanded ? Theme.space-12 : 0px;
+                spacing: Theme.space-8;
+                VerticalLayout {
+                    alignment: center;
+                    IconMenu { icon-color: Theme.on-surface-variant; }
+                }
+                if root.is-expanded: Text {
                     text: "Minewrap";
                     color: Theme.on-surface;
                     font-size: Theme.title-md;
@@ -102,54 +110,54 @@ export component NavRail inherits Rectangle {
             }
         }
 
-        Rectangle { height: Theme.space-4; }
+        if !root.compact && !root.narrow: Rectangle { height: Theme.space-4; }
 
         NavItem {
             label: "Console";
             active: root.active-tab == 0;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(0); }
             IconTerminal { icon-color: root.active-tab == 0 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Backups";
             active: root.active-tab == 5;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(5); }
             IconBackup { icon-color: root.active-tab == 5 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Settings";
             active: root.active-tab == 1;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(1); }
             IconSettings { icon-color: root.active-tab == 1 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Properties";
             active: root.active-tab == 2;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(2); }
             IconCode { icon-color: root.active-tab == 2 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Mods";
             active: root.active-tab == 3;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(3); }
             IconPuzzle { icon-color: root.active-tab == 3 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Notify";
             active: root.active-tab == 4;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(4); }
             IconBell { icon-color: root.active-tab == 4 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
         NavItem {
             label: "Nodes";
             active: root.active-tab == 6;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(6); }
             IconNodes { icon-color: root.active-tab == 6 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }
@@ -159,7 +167,7 @@ export component NavRail inherits Rectangle {
         NavItem {
             label: "Themes";
             active: root.active-tab == 7;
-            expanded: root.expanded;
+            expanded: root.is-expanded;
             clicked => { root.navigate(7); }
             IconPalette { icon-color: root.active-tab == 7 ? Theme.on-secondary-container : Theme.on-surface-variant; }
         }

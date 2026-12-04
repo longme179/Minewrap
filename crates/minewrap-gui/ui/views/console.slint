@@ -60,17 +60,25 @@ export component ConsoleView inherits VerticalLayout {
             font-weight: 600;
             vertical-alignment: center;
         }
-        M3TextField {
-            width: 220px;
-            text <=> root.console-filter;
-            placeholder-text: "Filter logs…";
-            font-size: Theme.body-md;
-            edited(v) => { root.console-filter-changed(v); }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            min-width: 80px;
+            max-width: 240px;
+            M3TextField {
+                height: 28px;
+                text <=> root.console-filter;
+                placeholder-text: "Filter logs…";
+                font-size: Theme.body-md;
+                edited(v) => { root.console-filter-changed(v); }
+            }
         }
-        TelemetryChip {
-            y: (parent.height - self.height) / 2;
-            label: root.ws-live ? "live" : "reconnecting…";
-            accent-color: root.ws-live ? Theme.status-online : Theme.status-starting;
+        VerticalLayout {
+            alignment: center;
+            TelemetryChip {
+                label: root.ws-live ? "live" : "reconnecting…";
+                accent-color: root.ws-live ? Theme.status-online : Theme.status-starting;
+            }
         }
         Rectangle { horizontal-stretch: 1; }
     }
@@ -196,14 +204,17 @@ export component ConsoleView inherits VerticalLayout {
                     root.cmd-text = "";
                 }
             }
-            M3Button {
-                label: "Send";
-                variant: "filled";
-                compact: true;
-                enabled: root.cmd-text != "" && root.instance-name != "";
-                clicked => {
-                    root.send-command(root.cmd-text);
-                    root.cmd-text = "";
+            VerticalLayout {
+                alignment: center;
+                M3Button {
+                    label: "Send";
+                    variant: "filled";
+                    compact: true;
+                    enabled: root.cmd-text != "" && root.instance-name != "";
+                    clicked => {
+                        root.send-command(root.cmd-text);
+                        root.cmd-text = "";
+                    }
                 }
             }
         }
