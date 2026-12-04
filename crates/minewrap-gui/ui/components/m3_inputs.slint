@@ -1,0 +1,294 @@
+// Pure Theme-bound Material 3 input controls (replaces std-widgets.slint form controls).
+// Keeps ScrollView from std-widgets.slint only for virtualized scrolling in M3TextArea.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { IconCheck, IconChevronDown } from "icons.slint";
+
+export component M3TextField inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <string> font-family: "Noto Sans";
+    in property <length> font-size: Theme.body-lg;
+    in property <bool> enabled: true;
+    in property <InputType> input-type: InputType.text;
+    callback edited(string);
+    callback accepted(string);
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    height: 34px;
+    border-radius: Theme.shape-sm;
+    background: Theme.surface-container-low;
+    border-width: ti.has-focus ? 2px : Theme.hairline;
+    border-color: ti.has-focus ? Theme.primary : Theme.outline;
+    animate border-color { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    clip: true;
+
+    forward-focus: ti;
+
+    if root.text == "" && root.placeholder-text != "": Text {
+        x: Theme.space-10;
+        y: 0;
+        width: parent.width - Theme.space-20;
+        height: parent.height;
+        text: root.placeholder-text;
+        color: Theme.on-surface-variant;
+        opacity: 0.7;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    ti := TextInput {
+        x: Theme.space-10;
+        y: 0;
+        width: parent.width - Theme.space-20;
+        height: parent.height;
+        text <=> root.text;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        color: Theme.on-surface;
+        selection-background-color: Theme.selection-bg;
+        selection-foreground-color: Theme.on-surface;
+        single-line: true;
+        enabled: root.enabled;
+        input-type: root.input-type;
+        vertical-alignment: center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+        key-pressed(event) => { return root.key-pressed(event); }
+    }
+}
+
+export component M3TextArea inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> font-family: "Noto Sans Mono";
+    in property <length> font-size: Theme.body-md;
+    in property <bool> enabled: true;
+    callback edited(string);
+
+    min-height: 90px;
+    border-radius: Theme.shape-sm;
+    background: Theme.surface-container-lowest;
+    border-width: ti.has-focus ? 2px : Theme.hairline;
+    border-color: ti.has-focus ? Theme.primary : Theme.outline;
+    clip: true;
+
+    forward-focus: ti;
+
+    ScrollView {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        ti := TextInput {
+            width: max(parent.visible-width - Theme.space-16, self.preferred-width);
+            height: max(parent.visible-height - Theme.space-16, self.preferred-height);
+            x: Theme.space-8;
+            y: Theme.space-8;
+            text <=> root.text;
+            font-family: root.font-family;
+            font-size: root.font-size;
+            color: Theme.on-surface;
+            selection-background-color: Theme.selection-bg;
+            selection-foreground-color: Theme.on-surface;
+            single-line: false;
+            wrap: word-wrap;
+            enabled: root.enabled;
+            edited => { root.edited(self.text); }
+        }
+    }
+}
+
+export component M3Switch inherits HorizontalLayout {
+    in-out property <bool> checked: false;
+    in property <string> text: "";
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    spacing: Theme.space-10;
+    height: 30px;
+
+    track := Rectangle {
+        width: 48px;
+        height: 26px;
+        border-radius: Theme.shape-full;
+        background: root.checked ? Theme.primary : Theme.surface-container-highest;
+        border-width: root.checked ? 0px : Theme.hairline;
+        border-color: Theme.outline;
+        animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+        thumb := Rectangle {
+            width: root.checked ? 20px : 16px;
+            height: root.checked ? 20px : 16px;
+            x: root.checked ? (parent.width - self.width - 3px) : 4px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.shape-full;
+            background: root.checked ? Theme.on-primary : Theme.outline;
+            animate x, width, height { duration: Theme.anim-fast; easing: cubic-bezier(0.2, 0.0, 0.0, 1.0); }
+        }
+
+        TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+
+    if root.text != "": Text {
+        text: root.text;
+        color: root.enabled ? Theme.on-surface : Theme.outline;
+        font-size: Theme.body-lg;
+        vertical-alignment: center;
+        TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+}
+
+export component M3Checkbox inherits HorizontalLayout {
+    in-out property <bool> checked: false;
+    in property <string> text: "";
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    spacing: Theme.space-8;
+    height: 28px;
+
+    box := Rectangle {
+        width: 18px;
+        height: 18px;
+        y: (parent.height - self.height) / 2;
+        border-radius: Theme.shape-xs;
+        background: root.checked ? Theme.primary : transparent;
+        border-width: root.checked ? 0px : 2px;
+        border-color: root.enabled ? Theme.outline : Theme.outline-variant;
+        animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+        if root.checked: IconCheck {
+            x: 2px;
+            y: 2px;
+            size: 14px;
+            icon-color: Theme.on-primary;
+        }
+
+        TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+
+    if root.text != "": Text {
+        text: root.text;
+        color: root.enabled ? Theme.on-surface : Theme.outline;
+        font-size: Theme.body-lg;
+        vertical-alignment: center;
+        TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+            }
+        }
+    }
+}
+
+export component M3Select inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <string> current-value: "";
+    in property <bool> enabled: true;
+    callback selected(string);
+
+    height: 34px;
+    border-radius: Theme.shape-sm;
+    background: Theme.surface-container-low;
+    border-width: Theme.hairline;
+    border-color: Theme.outline;
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+    HorizontalLayout {
+        padding-left: Theme.space-10;
+        padding-right: Theme.space-10;
+        spacing: Theme.space-8;
+        Text {
+            text: root.current-value;
+            color: root.enabled ? Theme.on-surface : Theme.outline;
+            font-size: Theme.body-lg;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        IconChevronDown {
+            y: (parent.height - self.height) / 2;
+            size: 16px;
+            icon-color: Theme.on-surface-variant;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled && root.model.length > 0) {
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            background: Theme.surface-container-high;
+            border-radius: Theme.shape-sm;
+            border-width: Theme.hairline;
+            border-color: Theme.outline-variant;
+            VerticalLayout {
+                padding: Theme.space-4;
+                spacing: 2px;
+                for item in root.model: Rectangle {
+                    height: 30px;
+                    border-radius: Theme.shape-xs;
+                    background: item == root.current-value ? Theme.secondary-container
+                        : (item-ta.has-hover ? Theme.surface-container-highest : transparent);
+                    item-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.current-value = item;
+                            root.selected(item);
+                            popup.close();
+                        }
+                    }
+                    Text {
+                        x: Theme.space-8;
+                        width: parent.width - Theme.space-16;
+                        height: parent.height;
+                        text: item;
+                        color: item == root.current-value ? Theme.on-secondary-container : Theme.on-surface;
+                        font-size: Theme.body-md;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

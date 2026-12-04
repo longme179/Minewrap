@@ -1,5 +1,20 @@
 # Release notes
 
+## v1.12.0
+
+- **Native Server Backup & Restore (`minewrap-core`, `minewrapd`, `minewrap-remote`, `minewrap-gui`).**
+  - Universal Minecraft backup engine supporting `tar.zst`, `tar.gz`, and external deduplicated snapshot engines (`restic` and `kopia`) for large modpack worlds.
+  - Direct `ProcessManager` integration (`save-off` → `save-all flush` → live stdout flush wait → `SaveOnGuard` `save-on`) with crash-safe `in_progress.json` recovery on daemon boot / `Online` transitions.
+  - Single-pass streaming SHA-256 hashing, dynamic disk-space preflight, world/dimension discovery (`level-name`, `_nether`, `_the_end`, modded dimensions), mod-jar manifests, GFS (`keep_last`/`keep_daily`/`keep_weekly`) + `max_total_bytes` quota retention, and cron/interval scheduling.
+  - Built-in pure-Rust remote uploaders for **S3 / Cloudflare R2 / MinIO** (AWS SigV4 over `reqwest` `rustls`) and **SFTP** (`russh` + `russh-sftp`), plus `Local`, `WebDav`, and structured `Rclone`.
+  - Safe Restore workflow (stop server → pre-restore snapshot → atomic swap → optional restart), `/events` WS live progress streaming, Discord backup embeds, and full Slint Backups UI.
+- **Material 3 Expressive + Multi-Theme UI Revamp (`minewrap-gui`).**
+  - Modularized Slint 1.18 UI (`models.slint`, `theme.slint`, `components/`, `views/`) with responsive Navigation Rail, tonal `surface-container-*` layering, `ConnectedGroup` (`Start | Stop | Restart`), `StatusBadge`, `TelemetryChip`, and `reduced-motion`-gated animations.
+  - Replaced `std-widgets.slint` form controls (`LineEdit`, `TextEdit`, `CheckBox`, `ComboBox`) with custom `Theme`-bound `m3_inputs` for full multi-theme parity including `--no-default-features`.
+  - Pure-Rust Multi-Theme Engine (`theme.json` persistence, WCAG AA contrast validation, synchronized console log colors): Dynamic HCT Seed Generator (`TonalSpot`, `Expressive`, `Vibrant`, `Fidelity`, `Neutral`; Light/Dark; Standard/Medium/High contrast) + 20 curated open-source presets (Catppuccin, Rosé Pine, Tokyo Night, Gruvbox, Nord, Everforest, Dracula, Kanagawa, Flexoki) and live Theme Studio.
+- **Security, stability & packaging audit fixes.**
+  - Rejected empty `data/token`, fixed `/dev/urandom` error handling, atomic `0600` secret/config writes, blocked WS `/console/{id}` newline injection, fixed `toggle_mod` symlink confinement, fixed JSON/ZIP/UTF-8/VarInt panics, non-blocking crash backoff, `EventBus` closed-subscriber pruning, `--config`/`--help` CLI flags, `RemoteClient` timeouts + HTTP status handling, multi-node `(node_id, instance_id)` disambiguation, and workspace lint inheritance (`0` warnings across all 4 crates).
+
 ## v1.11.0
 
 - **Java wrapper support.** Instances can now specify an argv prefix before

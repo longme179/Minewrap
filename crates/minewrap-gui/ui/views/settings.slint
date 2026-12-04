@@ -1,0 +1,373 @@
+// Per-instance Settings view (Instance, Probe, Restart cards).
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { M3Button, ErrorText } from "../components/m3_buttons.slint";
+import { M3TextField, M3TextArea, M3Switch, M3Select } from "../components/m3_inputs.slint";
+import { TonalCard } from "../components/m3_cards.slint";
+import { TelemetryChip } from "../components/m3_badges.slint";
+
+export component SettingsView inherits ScrollView {
+    in-out property <string> settings-name: "";
+    in-out property <string> settings-work-dir: "";
+    in-out property <string> settings-java: "java";
+    in-out property <string> settings-min-ram: "2048";
+    in-out property <string> settings-max-ram: "4096";
+    in-out property <string> settings-preset: "none";
+    in-out property <string> settings-jvm-extra: "";
+    in-out property <string> settings-launch-mode: "jar";
+    in-out property <string> settings-launch-args: "";
+    in-out property <bool> settings-autostart: false;
+    in-out property <string> settings-probe-host: "127.0.0.1";
+    in-out property <string> settings-probe-port: "25565";
+    in-out property <bool> settings-probe-query: false;
+    in-out property <string> settings-probe-timeout: "3";
+    in-out property <string> settings-restart-policy: "on-crash";
+    in-out property <string> settings-restart-max-retries: "5";
+    in-out property <string> settings-restart-backoff-base: "5";
+    in-out property <string> settings-restart-backoff-max: "300";
+    in-out property <string> settings-restart-reset-after: "600";
+    in-out property <[string]> settings-java-items: ["java"];
+    in-out property <string> settings-java-custom: "";
+    in-out property <string> settings-java-wrapper: "";
+    in property <bool> settings-wrapper-supported: true;
+    in property <string> settings-error: "";
+    in property <string> settings-status: "";
+    in property <string> settings-scan-note: "";
+    in property <string> settings-scan-error: "";
+    in property <bool> settings-dirty: false;
+    in property <bool> settings-loading: false;
+
+    callback touched();
+    callback save();
+    callback revert();
+    callback scan-workdir();
+
+    VerticalLayout {
+        spacing: Theme.space-12;
+        padding-right: Theme.space-12;
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            Text {
+                text: "Settings";
+                color: Theme.on-surface;
+                font-size: Theme.headline-sm;
+                font-weight: 600;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            TelemetryChip {
+                y: (parent.height - self.height) / 2;
+                label: root.settings-dirty ? "Unsaved changes" : "Saved";
+                accent-color: root.settings-dirty ? Theme.status-starting : Theme.on-surface-variant;
+            }
+            if root.settings-loading: Text {
+                text: "Loading…";
+                color: Theme.on-surface-variant;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+            }
+        }
+
+        // ---- Instance card ----
+        TonalCard {
+            VerticalLayout {
+                spacing: Theme.space-8;
+                padding: Theme.space-16;
+                Text { text: "Instance"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                Text { text: "Display name"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                M3TextField {
+                    text <=> root.settings-name;
+                    font-size: Theme.body-lg;
+                    edited => { root.touched(); }
+                    accepted => { root.save(); }
+                }
+
+                Text { text: "Work dir"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    M3TextField {
+                        text <=> root.settings-work-dir;
+                        placeholder-text: "/srv/minecraft/survival";
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-lg;
+                        horizontal-stretch: 1;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                    M3Button {
+                        label: "Validate";
+                        variant: "tonal";
+                        enabled: root.settings-work-dir != "";
+                        clicked => { root.scan-workdir(); }
+                    }
+                }
+                if root.settings-scan-note != "": Text {
+                    text: root.settings-scan-note;
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-md;
+                }
+                if root.settings-scan-error != "": ErrorText { content: root.settings-scan-error; }
+
+                Text { text: "Java runtime"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                M3Select {
+                    model: root.settings-java-items;
+                    current-value <=> root.settings-java;
+                    selected => { root.touched(); }
+                }
+                if root.settings-java == "Custom path…": HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Custom java path"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-java-custom;
+                        placeholder-text: "/path/to/bin/java";
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-lg;
+                        horizontal-stretch: 1;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Java wrapper"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-java-wrapper;
+                        placeholder-text: "env LD_PRELOAD=/usr/lib64/libmimalloc.so.2 MALLOC_ARENA_MAX=2";
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-lg;
+                        horizontal-stretch: 1;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                Text {
+                    text: "Wrapper elements are separated by spaces; values containing spaces are not supported.";
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.label-sm;
+                    wrap: word-wrap;
+                }
+                if !root.settings-wrapper-supported && root.settings-java-wrapper != "": Text {
+                    text: "This daemon build does not support the Java wrapper — restart minewrapd with the new build, then reopen Settings.";
+                    color: Theme.status-starting;
+                    font-size: Theme.body-md;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Min RAM (MiB)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-min-ram;
+                        placeholder-text: "256";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Max RAM (MiB)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-max-ram;
+                        placeholder-text: "512";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Preset"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3Select {
+                        model: ["none", "aikar", "custom"];
+                        current-value <=> root.settings-preset;
+                        selected => { root.touched(); }
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.settings-preset == "custom": Text {
+                    text: "Extra JVM args (one per line)";
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-md;
+                }
+                if root.settings-preset == "custom": M3TextArea {
+                    text <=> root.settings-jvm-extra;
+                    height: 90px;
+                    edited => { root.touched(); }
+                }
+                Text {
+                    text: "Final: -Xms" + root.settings-min-ram + " -Xmx" + root.settings-max-ram
+                        + (root.settings-preset == "aikar" ? " (Aikar's flags)" : "");
+                    color: Theme.on-surface-variant;
+                    font-family: "Noto Sans Mono";
+                    font-size: Theme.label-sm;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Launch mode"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3Select {
+                        model: ["jar", "args-file", "custom"];
+                        current-value <=> root.settings-launch-mode;
+                        selected => { root.touched(); }
+                        horizontal-stretch: 1;
+                    }
+                }
+                Text { text: "Launch args"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                M3TextField {
+                    text <=> root.settings-launch-args;
+                    placeholder-text: "-jar server.jar nogui";
+                    font-family: "Noto Sans Mono";
+                    edited => { root.touched(); }
+                    accepted => { root.save(); }
+                }
+                M3Switch {
+                    checked <=> root.settings-autostart;
+                    text: "Auto-start with daemon";
+                    toggled => { root.touched(); }
+                }
+            }
+        }
+
+        // ---- Probe card ----
+        TonalCard {
+            VerticalLayout {
+                spacing: Theme.space-8;
+                padding: Theme.space-16;
+                Text { text: "Probe"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Host"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-probe-host;
+                        placeholder-text: "127.0.0.1";
+                        font-family: "Noto Sans Mono";
+                        horizontal-stretch: 1;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Port"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-probe-port;
+                        placeholder-text: "25565";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Timeout (s)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-probe-timeout;
+                        placeholder-text: "3";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                M3Switch {
+                    checked <=> root.settings-probe-query;
+                    text: "Query enabled";
+                    toggled => { root.touched(); }
+                }
+            }
+        }
+
+        // ---- Restart card ----
+        TonalCard {
+            VerticalLayout {
+                spacing: Theme.space-8;
+                padding: Theme.space-16;
+                Text { text: "Restart"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Policy"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 150px; vertical-alignment: center; }
+                    M3Select {
+                        model: ["never", "on-crash"];
+                        current-value <=> root.settings-restart-policy;
+                        selected => { root.touched(); }
+                        horizontal-stretch: 1;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Max retries"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 150px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-restart-max-retries;
+                        placeholder-text: "5";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Backoff base (s)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 150px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-restart-backoff-base;
+                        placeholder-text: "5";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Backoff max (s)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 150px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-restart-backoff-max;
+                        placeholder-text: "300";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Reset after online (s)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 150px; vertical-alignment: center; }
+                    M3TextField {
+                        text <=> root.settings-restart-reset-after;
+                        placeholder-text: "600";
+                        width: 130px;
+                        edited => { root.touched(); }
+                        accepted => { root.save(); }
+                    }
+                }
+            }
+        }
+
+        if root.settings-error != "": ErrorText { content: root.settings-error; }
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            M3Button {
+                label: "Save";
+                variant: "filled";
+                enabled: root.settings-dirty && !root.settings-loading;
+                clicked => { root.save(); }
+            }
+            M3Button {
+                label: "Revert";
+                variant: "outlined";
+                enabled: root.settings-dirty && !root.settings-loading;
+                clicked => { root.revert(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.settings-status;
+                color: Theme.on-surface-variant;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

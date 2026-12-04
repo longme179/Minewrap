@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
+WorkingDirectory=%h/.config/minewrap
 ExecStart=%h/.local/bin/minewrapd
 Environment=MINEWRAP_CONFIG=%h/.config/minewrap/minewrap.toml
 # D1: the daemon is I/O-bound (a few sockets + subprocess pipes);

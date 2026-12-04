@@ -6,3 +6,4 @@ pub mod daemon;
 pub mod instances;
 pub mod nodes;
 pub mod runtime;
+pub mod theme;

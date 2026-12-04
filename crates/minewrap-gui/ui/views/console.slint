@@ -1,0 +1,211 @@
+// Console view: filter toolbar, 1000-line virtualized ListView, Jump-to-latest FAB, stdin bar.
+
+import { ListView } from "std-widgets.slint";
+import { LogLine } from "../models.slint";
+import { Theme } from "../theme.slint";
+import { M3Button, ExpressiveFab } from "../components/m3_buttons.slint";
+import { M3TextField } from "../components/m3_inputs.slint";
+import { TelemetryChip } from "../components/m3_badges.slint";
+
+export component ConsoleView inherits VerticalLayout {
+    in property <[LogLine]> lines: [];
+    in-out property <bool> stick: true;
+    in-out property <int> sel-lo: -1;
+    in-out property <int> sel-hi: -1;
+    in property <bool> ws-live: false;
+    in property <string> instance-name: "";
+    in-out property <string> cmd-text: "";
+    in-out property <string> console-filter: "";
+
+    callback console-filter-changed(string);
+    callback send-command(string);
+    callback cmd-history(int);
+    callback focus-console();
+
+    public function focus-stdin() {
+        cmd-input.focus();
+    }
+
+    public function page-up() {
+        lv.content-y = clamp(lv.content-y + lv.visible-height, min(0px, lv.visible-height - lv.content-height), 0px);
+        root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
+    }
+
+    public function page-down() {
+        lv.content-y = clamp(lv.content-y - lv.visible-height, min(0px, lv.visible-height - lv.content-height), 0px);
+        root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
+    }
+
+    public function sync-stick() {
+        if (root.stick && lv.content-height > lv.visible-height) {
+            lv.content-y = lv.visible-height - lv.content-height;
+        }
+    }
+
+    pure function row-at(y: length) -> int {
+        return root.lines.length == 0 ? -1
+            : clamp(floor((y - lv.content-y) / Theme.hairline / 22), 0, root.lines.length - 1);
+    }
+
+    spacing: Theme.space-8;
+
+    // Console toolbar
+    HorizontalLayout {
+        height: 36px;
+        spacing: Theme.space-8;
+        Text {
+            text: "Console";
+            color: Theme.on-surface;
+            font-size: Theme.title-md;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        M3TextField {
+            width: 220px;
+            text <=> root.console-filter;
+            placeholder-text: "Filter logs…";
+            font-size: Theme.body-md;
+            edited(v) => { root.console-filter-changed(v); }
+        }
+        TelemetryChip {
+            y: (parent.height - self.height) / 2;
+            label: root.ws-live ? "live" : "reconnecting…";
+            accent-color: root.ws-live ? Theme.status-online : Theme.status-starting;
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    // Console body (opaque surface-container-lowest for software-renderer performance)
+    Rectangle {
+        vertical-stretch: 1;
+        background: Theme.surface-container-lowest;
+        border-radius: Theme.shape-lg;
+        border-width: Theme.hairline;
+        border-color: Theme.outline-variant;
+        clip: true;
+
+        lv := ListView {
+            x: 0;
+            y: 0;
+            width: parent.width - Theme.vsep;
+            height: parent.height - Theme.divider;
+            for line[i] in root.lines: Rectangle {
+                height: Theme.line-h;
+                width: 100%;
+                background: (root.sel-hi >= 0 && i >= min(root.sel-lo, root.sel-hi) && i <= max(root.sel-lo, root.sel-hi))
+                    ? Theme.selection-bg : transparent;
+                HorizontalLayout {
+                    padding-left: Theme.space-10;
+                    padding-right: Theme.space-10;
+                    spacing: Theme.space-8;
+                    Text {
+                        text: line.ts;
+                        color: Theme.on-surface-variant;
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-md;
+                        width: 74px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "[" + line.tag + "]";
+                        color: Theme.level-color(line.level);
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-md;
+                        width: 66px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: line.msg;
+                        color: Theme.level-color(line.level);
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.body-md;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            scrolled => {
+                root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
+            }
+        }
+
+        // Selection overlay (leaves Theme.vsep for the scrollbar)
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width - Theme.vsep;
+            height: parent.height;
+            scroll-event(e) => {
+                lv.content-y = clamp(lv.content-y + e.delta-y, min(0px, lv.visible-height - lv.content-height), 0px);
+                root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
+                accept
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.focus-console();
+                    root.sel-lo = root.row-at(self.mouse-y);
+                    root.sel-hi = root.sel-lo;
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.sel-hi = root.row-at(self.mouse-y);
+                }
+            }
+        }
+
+        ExpressiveFab {
+            x: parent.width - self.width - Theme.space-24;
+            y: parent.height - self.height - Theme.space-12;
+            label: "Jump to latest";
+            visible: !root.stick;
+            clicked => { root.stick = true; }
+        }
+    }
+
+    // Stdin command bar
+    Rectangle {
+        height: 46px;
+        background: Theme.surface-container;
+        border-radius: Theme.shape-md;
+        border-width: Theme.hairline;
+        border-color: Theme.outline-variant;
+        HorizontalLayout {
+            padding: Theme.space-6;
+            spacing: Theme.space-8;
+            cmd-input := M3TextField {
+                text <=> root.cmd-text;
+                placeholder-text: "server command (stdin) — ↑/↓ history (Ctrl+L)";
+                font-family: "Noto Sans Mono";
+                font-size: Theme.body-lg;
+                horizontal-stretch: 1;
+                key-pressed(event) => {
+                    if (event.text == Key.UpArrow) {
+                        root.cmd-history(-1);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.cmd-history(1);
+                        return accept;
+                    }
+                    reject
+                }
+                accepted(v) => {
+                    root.send-command(v);
+                    root.cmd-text = "";
+                }
+            }
+            M3Button {
+                label: "Send";
+                variant: "filled";
+                compact: true;
+                enabled: root.cmd-text != "" && root.instance-name != "";
+                clicked => {
+                    root.send-command(root.cmd-text);
+                    root.cmd-text = "";
+                }
+            }
+        }
+    }
+}

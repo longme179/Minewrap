@@ -226,12 +226,10 @@ pub fn packet(payload: &[u8]) -> Vec<u8> {
 /// Status round-trip: handshake + status request + JSON parse (best-effort).
 pub async fn request_status(host: &str, port: u16, timeout: Duration) -> Result<RawStatus, String> {
     let addr = format!("{host}:{port}");
-    let stream = tokio::net::TcpStream::connect(&addr)
+    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr))
         .await
+        .map_err(|_| "connect timeout".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    let mut stream = tokio::time::timeout(timeout, async { Ok::<_, String>(stream) })
-        .await
-        .map_err(|_| "connect timeout".to_string())??;
 
     // handshake (packet id 0x00, protocol 47, host, port u16 BE, next state 1)
     let mut handshake = Vec::new();
@@ -299,7 +297,10 @@ pub async fn request_status(host: &str, port: u16, timeout: Duration) -> Result<
         return Err(format!("unexpected packet id {pid}"));
     }
     let (json_len, off2) = read_varint(&payload, off)?;
-    let end = (off2 + json_len as usize).min(payload.len());
+    if json_len <= 0 || (json_len as usize) > MAX_PACKET {
+        return Err(format!("invalid json length {json_len}"));
+    }
+    let end = off2.saturating_add(json_len as usize).min(payload.len());
     if end <= off2 {
         return Err("truncated json".into());
     }

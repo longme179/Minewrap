@@ -1,0 +1,290 @@
+// Theme Studio view: Preset Gallery, Catppuccin 14-accent selector, Dynamic HCT Seed Generator,
+// Accessibility & Motion toggles, and Live Preview + WCAG Contrast Badge.
+
+import { ScrollView } from "std-widgets.slint";
+import { ThemePresetRow, ThemeAccentRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+import { M3TextField, M3Switch } from "../components/m3_inputs.slint";
+import { TonalCard } from "../components/m3_cards.slint";
+import { StatusBadge, TelemetryChip } from "../components/m3_badges.slint";
+import { SegmentedTabs } from "../components/m3_nav.slint";
+
+export component ThemeStudioView inherits ScrollView {
+    in property <[ThemePresetRow]> presets: [];
+    in property <[ThemeAccentRow]> accents: [];
+    in-out property <string> engine: "preset"; // "preset" | "hct"
+    in-out property <string> active-preset-id: "catppuccin-mocha";
+    in-out property <string> active-accent-id: "mauve";
+    in property <bool> active-preset-supports-accents: true;
+    in-out property <string> seed-hex: "#22c55e";
+    in-out property <string> scheme-variant: "expressive";
+    in-out property <string> theme-mode: "dark";
+    in-out property <string> contrast-level: "standard";
+    in-out property <bool> reduced-motion: false;
+    in-out property <string> font-scale-label: "100%";
+    in property <string> contrast-grade: "AAA 12.1:1";
+
+    callback select-engine(string);
+    callback select-preset(string);
+    callback select-accent(string);
+    callback set-seed-hex(string);
+    callback select-variant(string);
+    callback select-mode(string);
+    callback select-contrast(string);
+    callback toggle-reduced-motion(bool);
+    callback select-font-scale(string);
+
+    VerticalLayout {
+        spacing: Theme.space-16;
+        padding-right: Theme.space-12;
+
+        HorizontalLayout {
+            spacing: Theme.space-12;
+            Text {
+                text: "Theme Studio";
+                color: Theme.on-surface;
+                font-size: Theme.headline-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            TelemetryChip {
+                y: (parent.height - self.height) / 2;
+                label: "WCAG " + root.contrast-grade;
+                accent-color: Theme.status-online;
+            }
+        }
+
+        // Engine selector
+        SegmentedTabs {
+            options: ["preset", "hct"];
+            current-value <=> root.engine;
+            selected(v) => { root.select-engine(v); }
+        }
+
+        // ---- Live Preview Card ----
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-16;
+                spacing: Theme.space-10;
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text {
+                        text: "Live Preview";
+                        color: Theme.primary;
+                        font-size: Theme.title-md;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    StatusBadge { label: "online"; code: 0; }
+                    TelemetryChip { label: "12/20 players"; accent-color: Theme.secondary; }
+                    TelemetryChip { label: "1.21.4"; accent-color: Theme.tertiary; }
+                }
+
+                Rectangle {
+                    background: Theme.surface-container-lowest;
+                    border-radius: Theme.shape-sm;
+                    border-width: Theme.hairline;
+                    border-color: Theme.outline-variant;
+                    VerticalLayout {
+                        padding: Theme.space-10;
+                        spacing: 4px;
+                        Text {
+                            text: "12:04:18 [INFO] Done (2.41s)! For help, type \"help\"";
+                            color: Theme.log-info;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.body-md;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "12:04:22 [WARN] Can't keep up! Is the server overloaded?";
+                            color: Theme.log-warn;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.body-md;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "12:04:25 [ERROR] Exception ticking world: java.lang.NullPointerException";
+                            color: Theme.log-error;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.body-md;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: "12:04:26 [DEBUG] Probe TCP 127.0.0.1:25565 -> 1.2ms";
+                            color: Theme.log-debug;
+                            font-family: "Noto Sans Mono";
+                            font-size: Theme.body-md;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Engine 1: Curated Presets ----
+        if root.engine == "preset": VerticalLayout {
+            spacing: Theme.space-12;
+
+            if root.active-preset-supports-accents: TonalCard {
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-8;
+                    Text { text: "Catppuccin Accent"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: Theme.space-6;
+                        for acc in root.accents: Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            border-radius: Theme.shape-full;
+                            background: acc.swatch;
+                            border-width: root.active-accent-id == acc.id ? 2px : 0px;
+                            border-color: Theme.on-surface;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.select-accent(acc.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            TonalCard {
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-8;
+                    Text { text: "Curated Palettes"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+                    for p in root.presets: Rectangle {
+                        height: 44px;
+                        border-radius: Theme.shape-sm;
+                        background: root.active-preset-id == p.id ? Theme.secondary-container : Theme.surface-container-low;
+                        border-width: Theme.hairline;
+                        border-color: root.active-preset-id == p.id ? Theme.primary : Theme.outline-variant;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-preset(p.id); }
+                        }
+                        HorizontalLayout {
+                            padding-left: Theme.space-12;
+                            padding-right: Theme.space-12;
+                            spacing: Theme.space-10;
+                            // Swatch dots
+                            HorizontalLayout {
+                                spacing: 4px;
+                                alignment: center;
+                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-surface; border-width: 1px; border-color: Theme.outline; }
+                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-primary; }
+                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-secondary; }
+                                Rectangle { width: 14px; height: 14px; y: 15px; border-radius: Theme.shape-full; background: p.preview-tertiary; }
+                            }
+                            Text {
+                                text: p.name;
+                                color: root.active-preset-id == p.id ? Theme.on-secondary-container : Theme.on-surface;
+                                font-size: Theme.body-lg;
+                                font-weight: root.active-preset-id == p.id ? 600 : 400;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            TelemetryChip {
+                                y: (parent.height - self.height) / 2;
+                                label: p.is-dark ? "Dark" : "Light";
+                                accent-color: Theme.on-surface-variant;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Engine 2: Dynamic HCT Seed Generator ----
+        if root.engine == "hct": TonalCard {
+            VerticalLayout {
+                padding: Theme.space-16;
+                spacing: Theme.space-12;
+                Text { text: "Dynamic M3 HCT Seed"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "Seed Hex"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 110px; vertical-alignment: center; }
+                    M3TextField {
+                        width: 140px;
+                        text <=> root.seed-hex;
+                        placeholder-text: "#22c55e";
+                        font-family: "Noto Sans Mono";
+                        edited(v) => { root.set-seed-hex(v); }
+                    }
+                    // Quick Minecraft-inspired swatches
+                    for swatch in ["#10b981", "#e11d48", "#8b5cf6", "#3b82f6", "#f59e0b", "#06b6d4"]: Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        y: 4px;
+                        border-radius: Theme.shape-full;
+                        background: swatch == "#10b981" ? #10b981
+                            : swatch == "#e11d48" ? #e11d48
+                            : swatch == "#8b5cf6" ? #8b5cf6
+                            : swatch == "#3b82f6" ? #3b82f6
+                            : swatch == "#f59e0b" ? #f59e0b : #06b6d4;
+                        border-width: root.seed-hex == swatch ? 2px : 0px;
+                        border-color: Theme.on-surface;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.seed-hex = swatch;
+                                root.set-seed-hex(swatch);
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+
+                Text { text: "Scheme Variant"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                SegmentedTabs {
+                    options: ["tonal-spot", "expressive", "vibrant", "fidelity", "neutral"];
+                    current-value <=> root.scheme-variant;
+                    selected(v) => { root.select-variant(v); }
+                }
+
+                Text { text: "Mode"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                SegmentedTabs {
+                    options: ["dark", "light", "system"];
+                    current-value <=> root.theme-mode;
+                    selected(v) => { root.select-mode(v); }
+                }
+
+                Text { text: "Contrast"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                SegmentedTabs {
+                    options: ["standard", "medium", "high"];
+                    current-value <=> root.contrast-level;
+                    selected(v) => { root.select-contrast(v); }
+                }
+            }
+        }
+
+        // ---- Accessibility & Motion ----
+        TonalCard {
+            VerticalLayout {
+                padding: Theme.space-16;
+                spacing: Theme.space-10;
+                Text { text: "Accessibility & Motion"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                M3Switch {
+                    checked <=> root.reduced-motion;
+                    text: "Reduced motion (disable transitions)";
+                    toggled(v) => { root.toggle-reduced-motion(v); }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space-8;
+                    Text { text: "UI Scale"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 110px; vertical-alignment: center; }
+                    SegmentedTabs {
+                        horizontal-stretch: 1;
+                        options: ["90%", "100%", "110%"];
+                        current-value <=> root.font-scale-label;
+                        selected(v) => { root.select-font-scale(v); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -22,8 +22,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
 DAEMON_ONLY=0
-[[ "${1:-}" == "--daemon-only" ]] && DAEMON_ONLY=1
+if [[ $# -gt 1 ]]; then
+  printf 'usage: %s [--daemon-only]\n' "$0" >&2
+  exit 2
+fi
+case "${1:-}" in
+  --daemon-only) DAEMON_ONLY=1 ;;
+  "") ;;
+  *)
+    printf 'usage: %s [--daemon-only]\n' "$0" >&2
+    exit 2
+    ;;
+esac
 
 log() { printf '[build] %s\n' "$*"; }
 die() { printf '[build] %s\n' "$*" >&2; exit 1; }

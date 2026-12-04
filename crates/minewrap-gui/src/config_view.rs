@@ -506,14 +506,13 @@ impl SettingsForm {
             .collect();
         map.insert("java_wrapper".to_string(), Value::Array(wrapper));
         map.insert("jvm_args".to_string(), Value::Array(jvm_args));
+        // Always send launch_args (empty array clears it).
         let args: Vec<Value> = self
             .launch_args
             .split_whitespace()
             .map(|a| Value::String(a.to_string()))
             .collect();
-        if !args.is_empty() {
-            map.insert("launch_args".to_string(), Value::Array(args));
-        }
+        map.insert("launch_args".to_string(), Value::Array(args));
         map.insert("autostart".to_string(), Value::Bool(self.autostart));
         map.insert(
             "probe".to_string(),
@@ -1229,5 +1228,20 @@ mod tests {
         let mut bad = form.clone();
         bad.max_log_chars = 9999;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn settings_patch_always_includes_empty_launch_args() {
+        let mut form = SettingsForm::from_view(&serde_json::json!({
+            "name": "Srv",
+            "work_dir": "/srv",
+            "launch_args": ["--nogui"],
+        }));
+        form.launch_args.clear();
+        let patch = form.to_patch();
+        assert_eq!(
+            patch.get("launch_args"),
+            Some(&serde_json::Value::Array(Vec::new()))
+        );
     }
 }

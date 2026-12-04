@@ -6,6 +6,7 @@
 //! confinement. Effectively Tauri-free: sending the same HTTP/WebSocket wire
 //! format as `minewrapd`.
 
+pub mod backup;
 pub mod config;
 pub mod discard;
 pub mod discord;
@@ -18,13 +19,23 @@ pub mod poller;
 pub mod process;
 pub mod properties;
 
-pub use config::{
-    DaemonConfig, DaemonSettings, DiscordConfig, InstanceConfig, InstanceDefaults, ProbeConfig,
-    RestartConfig,
+pub use backup::{
+    BackupManifest, BackupProgress, BackupRecord, BackupStatus, BackupTrigger, InProgressMarker,
+    ModHashEntry, RemoteUploadStatus, RestoreRequest, RestoreResult, RestoreScope,
 };
-pub use discord::{Notifier, build_state_change_embed, build_status_embed};
+pub use config::{
+    BackupConfig, BackupDefaults, BackupEngine, BackupMode, BackupNotifyConfig,
+    BackupScheduleConfig, DaemonConfig, DaemonSettings, DiscordConfig, ExternalEngineConfig,
+    InstanceConfig, InstanceDefaults, ProbeConfig, RemoteTargetConfig, RestartConfig,
+    RetentionConfig,
+};
+pub use discord::{
+    Notifier, build_backup_completed_embed, build_backup_failed_embed, build_backup_started_embed,
+    build_state_change_embed, build_status_embed,
+};
 pub use events::{
-    Event, EventBus, EventBus as EventBusT, LogLineEvent, RestartLoopEvent, StateChange,
+    BackupCompletedEvent, Event, EventBus, EventBus as EventBusT, LogLineEvent, RestartLoopEvent,
+    StateChange,
 };
 pub use java::{JavaRuntime, detect_all, min_java_for_minecraft};
 pub use launch::{

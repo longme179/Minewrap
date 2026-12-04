@@ -59,6 +59,37 @@ pub fn create_router(manager: Arc<InstanceManager>, auth: TokenAuth) -> Router {
         )
         .route("/api/v1/instances/{id}/mods", get(list_mods))
         .route("/api/v1/instances/{id}/mods/toggle", post(toggle_mod))
+        .route(
+            "/api/v1/instances/{id}/backups",
+            get(list_backups).post(trigger_backup),
+        )
+        .route("/api/v1/instances/{id}/backups/prune", post(prune_backups))
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}",
+            get(get_backup_manifest)
+                .patch(patch_backup)
+                .delete(delete_backup),
+        )
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}/manifest",
+            get(get_backup_manifest),
+        )
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}/pin",
+            post(pin_backup),
+        )
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}/restore",
+            post(restore_backup),
+        )
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}/download",
+            get(download_backup),
+        )
+        .route(
+            "/api/v1/instances/{id}/backups/{bid}/verify",
+            post(verify_backup),
+        )
         .route("/api/v1/java", get(detect_java))
         .route("/api/v1/scan-workdir", post(scan_workdir))
         .route("/console/{id}", get(ws::console_ws))
@@ -75,11 +106,13 @@ fn unauthorized() -> Response {
 }
 
 fn check_auth(auth: &TokenAuth, headers: &HeaderMap) -> Result<(), Response> {
-    let token = headers
+    let Some(token) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| crate::auth::bearer_from_header(h))
-        .unwrap_or_default();
+        .and_then(crate::auth::bearer_from_header)
+    else {
+        return Err(unauthorized());
+    };
     if auth.verify(&token) {
         Ok(())
     } else {
@@ -281,11 +314,19 @@ async fn scan_workdir(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
-    let work_dir = body
+    let Some(work_dir) = body
         .get("work_dir")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": "work_dir must be a non-empty string"})),
+        )
+            .into_response();
+    };
     let dir = std::path::PathBuf::from(&work_dir);
     let dir = if dir.is_absolute() {
         dir
@@ -490,6 +531,7 @@ async fn get_config(
                 "autostart": cfg.autostart,
                 "probe": cfg.probe,
                 "restart": cfg.restart,
+                "rcon": cfg.rcon,
                 "discord": {
                     "enabled": cfg.discord.enabled,
                     "webhook_set": cfg.discord.webhook_set(),
@@ -524,6 +566,13 @@ async fn update_config(
 ) -> impl axum::response::IntoResponse {
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
     }
     // Patch + persist (0600, v1 config_store parity). The running
     // core picks the new config up on its next spawn; probe/notifier
@@ -646,7 +695,13 @@ async fn write_properties(
                 .into_response();
         }
     };
-    let text = body.get("text").and_then(|t| t.as_str()).unwrap_or("");
+    let Some(text) = body.get("text").and_then(|t| t.as_str()) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": "text must be a string"})),
+        )
+            .into_response();
+    };
     let doc = minewrap_core::PropertiesDocument::parse(text);
     let mut errors = Vec::new();
     for line in &doc.lines {
@@ -744,6 +799,447 @@ async fn toggle_mod(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Backup & Restore REST endpoints
+// ---------------------------------------------------------------------------
+
+async fn list_backups(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let bm = mgr.backups();
+    match bm.list_records(&id) {
+        Ok(records) => {
+            let total_bytes: u64 = records.iter().map(|r| r.size_bytes).sum();
+            let active_job = bm.active_job(&id);
+            Json(json!({
+                "records": records,
+                "active_job": active_job,
+                "total_bytes": total_bytes,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": e})),
+        )
+            .into_response(),
+    }
+}
+
+async fn trigger_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let val = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let mode: Option<minewrap_core::config::BackupMode> = val
+        .get("mode")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let engine: Option<minewrap_core::config::BackupEngine> = val
+        .get("engine")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let tag: Option<String> = val
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let bm = mgr.backups();
+    let queued = minewrap_core::backup::BackupProgress {
+        job_id: format!(
+            "queued-{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        ),
+        instance_id: id.clone(),
+        status: minewrap_core::backup::BackupStatus::Queued,
+        bytes_processed: 0,
+        bytes_total_est: 0,
+        files_processed: 0,
+        files_total_est: 0,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        error: None,
+    };
+
+    tokio::spawn(async move {
+        let _ = bm
+            .run_backup(
+                &id,
+                crate::backup_service::TriggerOptions {
+                    trigger: Some(minewrap_core::backup::BackupTrigger::Manual),
+                    mode,
+                    engine,
+                    tag,
+                },
+            )
+            .await;
+    });
+
+    (StatusCode::ACCEPTED, Json(queued)).into_response()
+}
+
+async fn get_backup_manifest(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    match mgr.backups().get_manifest(&id, &bid) {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+    }
+}
+
+async fn patch_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let tag: Option<Option<String>> = body.get("tag").map(|v| v.as_str().map(ToString::to_string));
+    let pinned: Option<bool> = body.get("pinned").and_then(|v| v.as_bool());
+    match mgr.backups().patch_record(&id, &bid, tag, pinned) {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+    }
+}
+
+async fn pin_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let pinned = body
+        .and_then(|b| b.0.get("pinned").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+    match mgr.backups().patch_record(&id, &bid, None, Some(pinned)) {
+        Ok(rec) => Json(rec).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ForceQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<ForceQuery>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    match mgr.backups().delete_backup(&id, &bid, q.force).await {
+        Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        Err(e) if e.contains("pinned") => {
+            (StatusCode::CONFLICT, Json(json!({"detail": e}))).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response(),
+    }
+}
+
+async fn restore_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let scope_str = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("full");
+    let scope = match scope_str {
+        "world_only" | "world" => minewrap_core::backup::RestoreScope::WorldOnly,
+        "selected_paths" => {
+            let paths = body
+                .get("target_paths")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .unwrap_or_default();
+            minewrap_core::backup::RestoreScope::SelectedPaths(paths)
+        }
+        _ => minewrap_core::backup::RestoreScope::Full,
+    };
+    let skip_safety_snapshot = body
+        .get("skip_safety_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let restart_after = body
+        .get("restart_after")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let req = minewrap_core::backup::RestoreRequest {
+        backup_id: bid,
+        scope,
+        skip_safety_snapshot,
+        restart_after,
+    };
+    let bm = mgr.backups();
+    let queued = minewrap_core::backup::BackupProgress {
+        job_id: format!(
+            "restore-queued-{}",
+            chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        ),
+        instance_id: id.clone(),
+        status: minewrap_core::backup::BackupStatus::Restoring,
+        bytes_processed: 0,
+        bytes_total_est: 0,
+        files_processed: 0,
+        files_total_est: 0,
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        error: None,
+    };
+
+    tokio::spawn(async move {
+        let _ = bm.restore_backup(&id, req).await;
+    });
+
+    (StatusCode::ACCEPTED, Json(queued)).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PruneQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn prune_backups(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<PruneQuery>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    match mgr.backups().prune_backups(&id, q.dry_run).await {
+        Ok((plan, total_after)) => {
+            let evicted_ids: Vec<String> = plan.evicted.iter().map(|r| r.id.clone()).collect();
+            let reclaimed_bytes: u64 = plan.evicted.iter().map(|r| r.size_bytes).sum();
+            Json(json!({
+                "evicted_ids": evicted_ids,
+                "reclaimed_bytes": reclaimed_bytes,
+                "total_bytes_after": total_after,
+                "dry_run": q.dry_run,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": e})),
+        )
+            .into_response(),
+    }
+}
+
+async fn download_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let bm = mgr.backups();
+    let manifest = match bm.get_manifest(&id, &bid) {
+        Ok(m) => m,
+        Err(e) => {
+            return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
+        }
+    };
+    let archive_path = bm
+        .instance_backup_dir(&id)
+        .join(&manifest.record.archive_filename);
+    let file = match tokio::fs::File::open(&archive_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": format!("open archive: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = axum::body::Body::from_stream(stream);
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        manifest.record.archive_filename
+    );
+    let etag = format!("\"{}\"", manifest.record.sha256);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(axum::http::header::CONTENT_DISPOSITION, disp)
+        .header(axum::http::header::ETAG, etag)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn verify_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    if mgr.config_of(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    }
+    let bm = mgr.backups();
+    let manifest = match bm.get_manifest(&id, &bid) {
+        Ok(m) => m,
+        Err(e) => {
+            return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
+        }
+    };
+    let archive_path = bm
+        .instance_backup_dir(&id)
+        .join(&manifest.record.archive_filename);
+    let expected = manifest.record.sha256.clone();
+    let engine = manifest.record.engine;
+    let res = tokio::task::spawn_blocking(move || {
+        minewrap_core::backup::archive::verify_archive_sha256(&archive_path, &expected)?;
+        minewrap_core::backup::archive::verify_archive_stream(&archive_path, engine)
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Json(json!({"ok": true, "sha256": manifest.record.sha256})).into_response(),
+        Ok(Err(e)) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"ok": false, "detail": e})))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": format!("verify panicked: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
 // --- WebSocket handlers (lives here to keep routing together; impl in ws.rs) ---
 pub mod ws {
     use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -764,13 +1260,22 @@ pub mod ws {
         axum::extract::Path(instance_id): axum::extract::Path<String>,
     ) -> impl IntoResponse {
         // Bearer at the WS handshake (v1 parity): deny before accept.
-        let token = headers
+        let Some(token) = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(crate::auth::bearer_from_header)
-            .unwrap_or_default();
+        else {
+            return (axum::http::StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        };
         if !auth.verify(&token) {
             return (axum::http::StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        }
+        if mgr.config_of(&instance_id).is_none() {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({"detail": format!("unknown instance: {instance_id}")})),
+            )
+                .into_response();
         }
         ws.on_upgrade(move |socket| handle_console(socket, mgr, instance_id))
     }
@@ -803,9 +1308,20 @@ pub mod ws {
                             // Client -> daemon: {"type":"command","command":"say hi"}
                             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(json!({}));
                             if v.get("type").and_then(|t| t.as_str()) == Some("command") {
-                                let cmd = v.get("command").and_then(|c| c.as_str()).unwrap_or("");
-                                mgr.send_control(&instance_id, minewrap_core::Control::SendCommand(cmd.to_string()));
-                                let res = json!({"type": "command_result", "accepted": true});
+                                let cmd = v
+                                    .get("command")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("")
+                                    .replace(['\r', '\n'], "");
+                                let accepted = if cmd.trim().is_empty() {
+                                    false
+                                } else {
+                                    mgr.send_control(
+                                        &instance_id,
+                                        minewrap_core::Control::SendCommand(cmd),
+                                    )
+                                };
+                                let res = json!({"type": "command_result", "accepted": accepted});
                                 let _ = sender.send(Message::Text(res.to_string().into())).await;
                             }
                         }
@@ -838,11 +1354,13 @@ pub mod ws {
             TokenAuth,
         )>,
     ) -> impl IntoResponse {
-        let token = headers
+        let Some(token) = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(crate::auth::bearer_from_header)
-            .unwrap_or_default();
+        else {
+            return (axum::http::StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        };
         if !auth.verify(&token) {
             return (axum::http::StatusCode::UNAUTHORIZED, "invalid token").into_response();
         }
@@ -880,6 +1398,20 @@ pub mod ws {
                         Some(minewrap_core::Event::RestartLoop(rl)) => {
                             let msg = json!({"type": "restart_loop", "instance_id": rl.instance_id, "crash_count": rl.crash_count});
                             if sender.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                        }
+                        Some(minewrap_core::Event::BackupProgress(bp)) => {
+                            let mut val = serde_json::to_value(&bp).unwrap_or_else(|_| json!({}));
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("type".to_string(), json!("backup_progress"));
+                            }
+                            if sender.send(Message::Text(val.to_string().into())).await.is_err() { break; }
+                        }
+                        Some(minewrap_core::Event::BackupCompleted(bc)) => {
+                            let mut val = serde_json::to_value(&bc).unwrap_or_else(|_| json!({}));
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("type".to_string(), json!("backup_completed"));
+                            }
+                            if sender.send(Message::Text(val.to_string().into())).await.is_err() { break; }
                         }
                         None => break,
                     }

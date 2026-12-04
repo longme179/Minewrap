@@ -84,6 +84,7 @@ mod tests {
             restart: Default::default(),
             rcon: None,
             discord: Default::default(),
+            backup: Default::default(),
         }
     }
 

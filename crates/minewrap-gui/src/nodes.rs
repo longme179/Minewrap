@@ -251,6 +251,31 @@ impl NodeService {
         url: String,
         token: String,
     ) -> Result<NodeSummary, MinewrapError> {
+        let name = name.trim().to_string();
+        let url = url.trim().trim_end_matches('/').to_string();
+        let token = token.trim().to_string();
+        if name.is_empty() {
+            return Err(MinewrapError::invalid("node name is required"));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(MinewrapError::invalid(
+                "node URL must start with http:// or https://",
+            ));
+        }
+        let uri: tokio_tungstenite::tungstenite::http::Uri = url
+            .parse()
+            .map_err(|_| MinewrapError::invalid("invalid node URL"))?;
+        if uri.authority().is_none() {
+            return Err(MinewrapError::invalid("node URL must include a host"));
+        }
+        if token.is_empty()
+            || tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+                "Bearer {token}"
+            ))
+            .is_err()
+        {
+            return Err(MinewrapError::invalid("invalid or empty node token"));
+        }
         let id = format!("remote-{}", url.replace(['/', ':', '.'], "-"));
         let record = NodeRecord {
             id: id.clone(),
@@ -295,11 +320,22 @@ impl NodeService {
 
     /// Health-probe one node and update its cached state.
     pub async fn probe_node(&self, node_id: &str) -> Result<NodeState, MinewrapError> {
+        self.probe_node_health(node_id)
+            .await
+            .map(|_| NodeState::Connected)
+    }
+
+    /// Health-probe one node, returning the full [`HealthResponse`] and
+    /// updating its cached state.
+    pub async fn probe_node_health(
+        &self,
+        node_id: &str,
+    ) -> Result<minewrap_remote::types::HealthResponse, MinewrapError> {
         let client = self.with_retry_401(node_id)?;
         match client.health_timeout(std::time::Duration::from_secs(3)).await {
-            Ok(_) => {
+            Ok(h) => {
                 self.set_node_state(node_id, NodeState::Connected);
-                Ok(NodeState::Connected)
+                Ok(h)
             }
             Err(e) => {
                 let state = minewrap_remote::RemoteClient::state_from_error(&e);
@@ -508,7 +544,7 @@ fn action_from(v: serde_json::Value) -> Action {
         .get("ok")
         .and_then(|x| x.as_bool())
         .or_else(|| v.get("accepted").and_then(|x| x.as_bool()))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let detail = v.get("detail").and_then(|x| x.as_str()).map(String::from);
     Action { ok, detail }
 }
@@ -647,5 +683,44 @@ mod tests {
             node_state_summary(NodeState::Incompatible),
             ("incompatible".to_string(), 4)
         );
+    }
+
+    #[test]
+    fn add_remote_node_validates_url_and_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "minewrap-nodes-test-validate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_config(&dir);
+        let registry = dir.join("minewrap").join("nodes.json");
+        let svc = NodeService::load_at(&config, registry).unwrap();
+
+        assert!(svc
+            .add_remote_node("".into(), "http://127.0.0.1:8391".into(), "tok".into())
+            .is_err());
+        assert!(svc
+            .add_remote_node("R".into(), "ftp://127.0.0.1:8391".into(), "tok".into())
+            .is_err());
+        assert!(svc
+            .add_remote_node("R".into(), "http://bad host:8391".into(), "tok".into())
+            .is_err());
+        assert!(svc
+            .add_remote_node("R".into(), "http://127.0.0.1:8391".into(), "".into())
+            .is_err());
+        assert!(svc
+            .add_remote_node("R".into(), "http://127.0.0.1:8391".into(), "bad\ntok".into())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_from_requires_explicit_ok_or_accepted() {
+        assert!(!action_from(serde_json::json!({})).ok);
+        assert!(action_from(serde_json::json!({"ok": true})).ok);
+        assert!(action_from(serde_json::json!({"accepted": true})).ok);
+        assert!(!action_from(serde_json::json!({"ok": false})).ok);
     }
 }

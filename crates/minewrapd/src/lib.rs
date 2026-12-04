@@ -9,10 +9,14 @@
 
 pub mod api;
 pub mod auth;
+pub mod backup_engines;
+pub mod backup_remotes;
+pub mod backup_service;
 pub mod discord_service;
 pub mod instances;
 pub mod poller_task;
 pub mod state_keeper;
 
 pub use api::{create_router, ws};
+pub use backup_service::{BackupManager, BackupScheduler};
 pub use instances::InstanceManager;

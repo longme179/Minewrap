@@ -1,0 +1,122 @@
+// Material 3 Expressive design tokens pushed from Rust (`src/theme/`).
+
+export global Theme {
+    in-out property <bool> is-dark: true;
+    in-out property <bool> reduced-motion: false;
+    in-out property <duration> anim-fast: 150ms;
+    in-out property <duration> anim-med: 250ms;
+    in-out property <duration> anim-slow: 350ms;
+
+    // --- M3 Primary ---
+    in-out property <color> primary: #cba6f7;
+    in-out property <color> on-primary: #11111b;
+    in-out property <color> primary-container: #453a5a;
+    in-out property <color> on-primary-container: #cdd6f4;
+
+    // --- M3 Secondary ---
+    in-out property <color> secondary: #89b4fa;
+    in-out property <color> on-secondary: #11111b;
+    in-out property <color> secondary-container: #36415c;
+    in-out property <color> on-secondary-container: #cdd6f4;
+
+    // --- M3 Tertiary ---
+    in-out property <color> tertiary: #94e2d5;
+    in-out property <color> on-tertiary: #11111b;
+    in-out property <color> tertiary-container: #354c4f;
+    in-out property <color> on-tertiary-container: #cdd6f4;
+
+    // --- M3 Surfaces (Tonal Elevation) ---
+    in-out property <color> surface: #1e1e2e;
+    in-out property <color> surface-dim: #181825;
+    in-out property <color> surface-bright: #45475a;
+    in-out property <color> surface-container-lowest: #11111b;
+    in-out property <color> surface-container-low: #181825;
+    in-out property <color> surface-container: #313244;
+    in-out property <color> surface-container-high: #45475a;
+    in-out property <color> surface-container-highest: #585b70;
+
+    // --- Content & Outlines ---
+    in-out property <color> on-surface: #cdd6f4;
+    in-out property <color> on-surface-variant: #bac2de;
+    in-out property <color> outline: #6c7086;
+    in-out property <color> outline-variant: #45475a;
+    in-out property <color> inverse-surface: #cdd6f4;
+    in-out property <color> inverse-on-surface: #1e1e2e;
+    in-out property <color> scrim: #000000aa;
+
+    // --- Error ---
+    in-out property <color> error: #f38ba8;
+    in-out property <color> on-error: #11111b;
+    in-out property <color> error-container: #503445;
+    in-out property <color> on-error-container: #cdd6f4;
+
+    // --- Server & Console Semantics ---
+    in-out property <color> status-online: #a6e3a1;
+    in-out property <color> status-starting: #f9e2af;
+    in-out property <color> status-stopping: #f9e2af;
+    in-out property <color> status-offline: #6c7086;
+    in-out property <color> status-crashed: #f38ba8;
+    in-out property <color> status-unresponsive: #f38ba8;
+
+    in-out property <color> metric-cpu: #cba6f7;
+    in-out property <color> metric-ram: #94e2d5;
+    in-out property <color> metric-tps: #a6e3a1;
+
+    in-out property <color> log-info: #cdd6f4;
+    in-out property <color> log-warn: #f9e2af;
+    in-out property <color> log-error: #f38ba8;
+    in-out property <color> log-debug: #89dceb;
+    in-out property <color> selection-bg: #45475a;
+
+    // --- M3 Type Scale ---
+    in-out property <length> display-sm: 24pt;
+    in-out property <length> headline-sm: 18pt;
+    in-out property <length> title-lg: 15pt;
+    in-out property <length> title-md: 12.5pt;
+    in-out property <length> body-lg: 10.5pt;
+    in-out property <length> body-md: 9.5pt;
+    in-out property <length> label-lg: 10pt;
+    in-out property <length> label-sm: 8.5pt;
+
+    // --- M3 Shape Scale ---
+    out property <length> shape-xs: 4px;
+    out property <length> shape-sm: 8px;
+    out property <length> shape-md: 12px;
+    out property <length> shape-lg: 16px;
+    out property <length> shape-xl: 24px;
+    out property <length> shape-full: 999px;
+
+    // --- Spacing & Layout ---
+    out property <length> hairline: 1px;
+    out property <length> divider: 2px;
+    out property <length> vsep: 14px;
+    out property <length> line-h: 22px;
+    out property <length> space-2: 2px;
+    out property <length> space-4: 4px;
+    out property <length> space-6: 6px;
+    out property <length> space-8: 8px;
+    out property <length> space-10: 10px;
+    out property <length> space-12: 12px;
+    out property <length> space-16: 16px;
+    out property <length> space-20: 20px;
+    out property <length> space-24: 24px;
+
+    out property <length> win-w: 1280px;
+    out property <length> win-h: 800px;
+    out property <length> wiz-min-w: 720px;
+    out property <length> wiz-min-h: 660px;
+
+    pure public function state-color(code: int) -> color {
+        return code == 0 ? root.status-online
+            : (code == 1 || code == 2) ? root.status-starting
+            : (code == 4 || code == 5) ? root.status-crashed
+            : root.status-offline;
+    }
+
+    pure public function level-color(level: int) -> color {
+        return level == 1 ? root.log-warn
+            : level == 2 ? root.log-error
+            : level == 3 ? root.log-debug
+            : root.log-info;
+    }
+}

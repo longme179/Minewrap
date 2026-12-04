@@ -100,44 +100,33 @@ never produce `offline` while the process runs.
 
 Child stdout (BufReader, UTF-8-lossy, huge lines truncated) →
 bounded `mpsc` → daemon batches (40 ms / ≤100 lines) on the `/events`
-WebSocket → the GUI forwarder re-emits `logs:batch` to the webview +
-bounded ring for Discord/backfill. Frontend keeps the full ring
-(default 1000, configurable), auto-sticks to bottom and pauses on
-scroll-up. Reconnects backfill the gap via `GET …/logs?since_seq`.
+WebSocket → the GUI background runtime forwards `UiMsg::Lines` over
+`std::sync::mpsc` to the Slint UI thread (which drains it on a timer) +
+bounded ring in `minewrap-core` for Discord/backfill. The Slint console
+keeps its own ring, auto-sticks to bottom and pauses on scroll-up.
+Reconnects backfill the gap via `GET …/logs?since_seq`.
 
-## IPC command/event contract (authoritative)
+## GUI runtime boundary (`minewrap-gui` ↔ `minewrap-remote`)
 
-All calls carry `node_id`. Errors are `MinewrapError{code, message}` with
-codes `unauthorised`, `incompatible_version`, `offline`, `gone`.
+`minewrap-gui` runs the Slint event loop on the UI thread and a
+current-thread Tokio runtime in a dedicated background OS thread
+(`crates/minewrap-gui/src/runtime.rs`). All network calls go through
+`minewrap-remote` (HTTP + WebSocket, Bearer token auth); errors map to
+`MinewrapError` (`unauthorised`, `incompatible_version`, `offline`,
+`gone`).
 
-### Commands (Tauri, `async`)
+- **UI → runtime (`tokio::sync::mpsc::UnboundedSender<Cmd>`)**:
+  - Instance lifecycle & console: `Control(node, instance, action)` (`start`/`stop`/`restart`), `SendCommand`, `AddInstance`, `RemoveInstance`
+  - Configuration & files: `GetConfig`, `UpdateConfig`, `GetProperties`, `WriteProperties`, `ListMods`, `ToggleMod`, `NotifSave`, `DiscordTest`
+  - Discovery & nodes: `DetectJava`, `ScanWorkdir`, `ProbeNode`, `AddNode`, `RemoveNode`
+- **Selection state (`tokio::sync::watch`)**: the UI thread publishes `Option<(node_id, instance_id)>` so the background WS task subscribes to `/events` and backfills logs for the active instance.
+- **Runtime → UI (`std::sync::mpsc::Sender<UiMsg>`, drained by a Slint timer)**:
+  - `Instances(Vec<NodeInstances>)`, `NodeState(String, NodeState)`, `Health(Result<HealthResponse, String>)`
+  - `WsState(bool)`, `Lines { instance, lines }`, `Notice(String)`, `Error(String)`
+  - `InstanceAdded`, `InstanceRemoved`, `ConfigFetched`, `ConfigSaved`, `PropertiesFetched`, `PropertiesSaved`, `ModsFetched`, `ModsToggled`, `NotifSaved`, `DiscordTestFetched`, `JavaRuntimes`, `WorkDirScan`
 
-| Command | Args | Returns | v1 equivalent |
-|---|---|---|---|
-| `list_instances` | `node_id` | `InstanceSummary[]` | `GET /instances` |
-| `get_snapshot` | `node_id, instance_id` | `SnapshotDto` | `GET /instances/{id}` |
-| `instance_start` / `instance_stop` / `instance_restart` | `node_id, instance_id` | `Action` | `POST …/start|stop|restart` |
-| `send_command` | `node_id, instance_id, command` | `Action` | `POST …/command` |
-| `get_logs` | `node_id, instance_id, limit, since_seq` | `LogLine[]` | `GET …/logs` |
-| `get_config` / `update_config` | `node_id, instance_id (, patch)` | `ConfigView` / `Action` | `GET/PUT …/config` |
-| `add_instance` / `remove_instance` | `(config)` / `node_id, instance_id` | `Action` | `POST /instances` · `DELETE /instances/{id}` |
-| `detect_java` | — | `JavaRuntime[]` | `GET /java` (v1.10.0) |
-| `scan_launch` | `node_id, work_dir` | `LaunchScan` | `POST /scan-workdir` (v1.10.0) |
-| `read_properties` / `write_properties` | `node_id, instance_id (, doc)` | `PropertiesDoc` | *new* |
-| `list_mods` / `toggle_mod` | `node_id, instance_id (, name)` | `ModDto[]` / `Action` | *new* |
-| `discord_test` | `node_id, instance_id` | `DiscordTestResponse` | `POST …/discord/test` |
-| `list_nodes` / `add_node` / `remove_node` / `retry_node` | node | `Node[]` / `Node` / `Action` | gui node store |
-| `health` | `node_id` | `Action` | `GET /health` |
-
-### Events (frontend listens)
-
-- `logs:batch` `{ node_id, instance_id, lines: [LogLine…], first_seq, last_seq }`
-- `state:changed` `{ node_id, instance_id, old_state, new_state, reason }`
-- `nodes:changed` `{ node_id, state? }` (v1.10.0: emitted on forwarder
-  connect/disconnect and when the daemon's instance list changes)
-
-Payload caps: ≤100 lines per batch. DTOs live in `minewrap-remote`
-(shapes ported from v1.0.0 `mcpanel_common/api.py`).
+Payload caps: ≤100 lines per log batch. Shared DTOs live in
+`minewrap-remote`.
 
 ## Config schema (`minewrap.toml`, schema 1)
 
@@ -146,7 +135,7 @@ Payload caps: ≤100 lines per batch. DTOs live in `minewrap-remote`
 host = "127.0.0.1"
 port = 8080
 data_dir = "./data"
-token = "…"                      # read from keyring/0600 file when present
+token = "…"                      # else read/generated in {data_dir}/token (0600)
 status_poll_interval = 15
 unresponsive_after_failures = 2
 [daemon.defaults]
@@ -171,7 +160,7 @@ max_retries = 5, backoff_base_seconds = 5, backoff_max_seconds = 300
 reset_after_online_seconds = 600
 [instances.discord]
 enabled = true
-webhook_url = "https://…"       # stored in the keyring/0600, exposed as webhook_set
+webhook_url = "https://…"       # stored in minewrap.toml (0600), exposed as webhook_set
 mode = "edit-in-place"          # edit-in-place | new-message
 interval_seconds = 600, first_push_delay_seconds = 10
 log_lines = 15, max_log_chars = 1500
@@ -183,14 +172,16 @@ host = "127.0.0.1", port = 25575
 password_env = "MC_RCON_PASSWORD"
 ```
 
-Migration from v1.x `config.toml`: fields map 1:1 except `token` and `discord.webhook_url` move to the secrets store; `data_dir`/`work_dir` resolve against the config file. Unknown keys fail loudly (`deny_unknown_fields`).
+Migration from v1.x `config.toml`: fields map 1:1; `data_dir`/`work_dir` resolve against the config file. Unknown keys fail loudly (`deny_unknown_fields`).
 
 ## Secrets
 
-Tokens/webhooks in the OS keyring (Secret Service) when available, else a
-`0600` file. Secrets never appear in logs, errors, UI text or git; config
-writes are `0600`; webhook is write-only over the API (`webhook_set: bool`
-in views). Never expose RCON. Daemon binds `127.0.0.1` by default.
+The daemon bearer token lives in `{data_dir}/token` (`0600`, auto-generated
+on first run if not set in `minewrap.toml`). Remote node credentials persist in
+`~/.config/minewrap/nodes.json` (`0600`). Discord `webhook_url` is stored in
+`minewrap.toml` (`0600` on config writes) and is write-only over the REST API
+(`webhook_set: bool` in views). Secrets never appear in logs, errors, UI text
+or git. Never expose RCON. Daemon binds `127.0.0.1` by default.
 
 ## Threading / memory budget
 

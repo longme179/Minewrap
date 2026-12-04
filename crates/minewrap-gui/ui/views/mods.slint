@@ -1,0 +1,125 @@
+// Searchable Mods list with M3Switch toggles.
+
+import { ScrollView } from "std-widgets.slint";
+import { ModRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+import { M3TextField, M3Switch } from "../components/m3_inputs.slint";
+import { TonalCard } from "../components/m3_cards.slint";
+import { TelemetryChip } from "../components/m3_badges.slint";
+
+export component ModsView inherits ScrollView {
+    in property <[ModRow]> mods-filtered: [];
+    in-out property <string> mods-filter: "";
+    in property <string> mods-busy: "";
+    in property <string> mods-status: "";
+    in property <string> mods-count: "";
+    in property <bool> mods-empty: false;
+    in property <bool> mods-loading: false;
+
+    callback touched();
+    callback toggle(string, bool);
+
+    VerticalLayout {
+        spacing: Theme.space-12;
+        padding-right: Theme.space-12;
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            Text {
+                text: "Mods";
+                color: Theme.on-surface;
+                font-size: Theme.headline-sm;
+                font-weight: 600;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            M3TextField {
+                text <=> root.mods-filter;
+                placeholder-text: "Search mods…";
+                font-size: Theme.body-lg;
+                width: 240px;
+                edited => { root.touched(); }
+            }
+            if root.mods-loading: Text {
+                text: "Loading…";
+                color: Theme.on-surface-variant;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            Text {
+                text: root.mods-count;
+                color: Theme.on-surface-variant;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+            }
+            if root.mods-status != "": TelemetryChip {
+                label: root.mods-status;
+                accent-color: Theme.on-surface-variant;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        if root.mods-empty && root.mods-filter != "": TonalCard {
+            VerticalLayout {
+                padding: Theme.space-16;
+                Text {
+                    text: "No results — try clearing the filter.";
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-lg;
+                }
+            }
+        }
+
+        if root.mods-empty && root.mods-filter == "": TonalCard {
+            VerticalLayout {
+                padding: Theme.space-16;
+                Text {
+                    text: "No mods found.\nDrop .jar files into <work_dir>/mods/.";
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-lg;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        for m in root.mods-filtered: TonalCard {
+            visible: !root.mods-empty;
+            height: 48px;
+            HorizontalLayout {
+                padding-left: Theme.space-12;
+                padding-right: Theme.space-12;
+                spacing: Theme.space-10;
+                Text {
+                    text: m.name;
+                    color: Theme.on-surface;
+                    font-family: "Noto Sans Mono";
+                    font-size: Theme.body-lg;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text {
+                    text: m.size;
+                    color: Theme.on-surface-variant;
+                    font-size: Theme.body-md;
+                    width: 72px;
+                    vertical-alignment: center;
+                }
+                TelemetryChip {
+                    y: (parent.height - self.height) / 2;
+                    label: root.mods-busy == m.name ? "Working…" : (m.enabled ? "enabled" : "disabled");
+                    accent-color: m.enabled ? Theme.status-online : Theme.on-surface-variant;
+                }
+                M3Switch {
+                    y: (parent.height - self.height) / 2;
+                    checked: m.enabled;
+                    enabled: root.mods-busy != m.name;
+                    toggled(next) => { root.toggle(m.name, next); }
+                }
+            }
+        }
+    }
+}

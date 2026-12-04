@@ -21,7 +21,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use minewrap_remote::types::{InstanceSummaryDto, LogLineDto};
+use minewrap_remote::types::{
+    BackupProgressDto, BackupRecordDto, InstanceSummaryDto, LogLineDto,
+};
 use minewrap_gui::config_view::{
     DiscordForm, RAM_MIN_MB, SettingsForm, WizardForm, config_save_error_text,
     config_view_has_java_wrapper, custom_java_value, resolve_java_path,
@@ -34,11 +36,16 @@ use tokio::sync::{mpsc, watch};
 use minewrap_gui::console::{self, PushOutcome, Ring};
 use minewrap_gui::daemon;
 use minewrap_gui::instances;
+use minewrap_gui::theme::{
+    self, ContrastLevel, ResolvedTheme, SchemeVariant, ThemeConfig, ThemeEngine, ThemeMode,
+    contrast::parse_hex,
+    presets::{CATPPUCCIN_ACCENTS, PRESETS},
+};
 
 slint::include_modules!();
 
 /// A line accepted by the ring but not yet pushed to the Slint model.
-type PendingLine = (String, LogLineDto);
+type PendingLine = (String, String, LogLineDto);
 
 /// UI-thread state shared by callbacks and the 50 ms drain timer.
 struct State {
@@ -74,7 +81,7 @@ struct State {
     config_target: Option<String>,
     /// Instance id the user tried to switch to while a panel is dirty
     /// (awaiting confirm-discard).
-    pending_switch: Option<String>,
+    pending_switch: Option<(String, String)>,
     /// Tab the user tried to open while the current panel is dirty
     /// (awaiting confirm-discard).
     pending_tab: Option<i32>,
@@ -89,6 +96,12 @@ struct State {
     /// search filter.
     mods: Vec<ModRow>,
     mods_filter: String,
+    /// Cached backup records for the selected instance.
+    backups: Vec<BackupRecordDto>,
+    /// Backup id when a manifest fetch was triggered by "Verify".
+    backup_verify_target: Option<String>,
+    /// Whether deleting the pending backup requires `?force=true` (pinned).
+    backup_delete_force: bool,
     /// Console substring filter (v1.9.3 parity): when non-empty, the
     /// visible model holds only matching ring lines.
     console_filter: String,
@@ -96,6 +109,7 @@ struct State {
     /// forwards, -1 = "not browsing".
     cmd_history: Vec<String>,
     cmd_history_index: i32,
+    theme_config: ThemeConfig,
 }
 
 impl State {
@@ -133,6 +147,7 @@ impl State {
             2 => load_properties(ui, self, node_id, id),
             3 => load_mods(ui, self, node_id, id),
             4 => load_notifications(ui, self, node_id, id),
+            5 => load_backups(ui, self, node_id, id),
             _ => {
                 self.settings_dirty = false;
                 self.properties_dirty = false;
@@ -323,10 +338,12 @@ impl State {
     fn drain_ring(&mut self, budget: usize) {
         let mut left = budget;
         while left > 0 {
-            let Some((instance, dto)) = self.pending.pop_front() else {
+            let Some((node_id, instance, dto)) = self.pending.pop_front() else {
                 break;
             };
-            if self.selected.as_deref() != Some(instance.as_str()) {
+            if self.selected_node.as_deref() != Some(node_id.as_str())
+                || self.selected.as_deref() != Some(instance.as_str())
+            {
                 continue;
             }
             let line = console::make_line(
@@ -383,17 +400,15 @@ impl State {
     }
 
     fn copy(&mut self, lo: i32, hi: i32) {
-        let n = self.ring.len() as i32;
+        use slint::Model;
+        let n = self.line_model.row_count() as i32;
         let (lo, hi) = (lo.max(0), hi.min(n - 1));
         if lo > hi || n == 0 {
             return;
         }
-        let text: String = self
-            .ring
-            .iter()
-            .skip(lo as usize)
-            .take((hi - lo + 1) as usize)
-            .map(|l| l.display())
+        let text: String = (lo..=hi)
+            .filter_map(|i| self.line_model.row_data(i as usize))
+            .map(|l| format!("{} [{}] {}", l.ts, l.tag, l.msg))
             .collect::<Vec<_>>()
             .join("\n");
         if self.clipboard.is_none() {
@@ -409,15 +424,6 @@ impl State {
             other => eprintln!("COPY FAILED {:?}", other.map(|r| r.err())),
         }
     }
-}
-
-/// Which node owns an instance id (from the latest poll).
-fn resolve_node(state: &State, id: &str) -> Option<String> {
-    state
-        .instances_by_node
-        .iter()
-        .find(|(_, list)| list.iter().any(|i| &i.id == id))
-        .map(|(node, _)| node.clone())
 }
 
 /// The `(node_id, instance_id)` of the current selection.
@@ -456,11 +462,7 @@ fn dirty_panel(state: &State) -> (&'static str, &'static str, &'static str) {
 /// confirmed.
 fn finish_pending(state: &mut State, ui: &App) {
     ui.set_confirm_open(false);
-    if let Some(id) = state.pending_switch.take() {
-        let node = match resolve_node(state, &id) {
-            Some(n) => n,
-            None => return,
-        };
+    if let Some((node, id)) = state.pending_switch.take() {
         state.select(ui, &node, &id);
         return;
     }
@@ -485,6 +487,11 @@ fn finish_pending(state: &mut State, ui: &App) {
             4 => {
                 if let Some((node, id)) = selection(state) {
                     load_notifications(ui, state, &node, &id);
+                }
+            }
+            5 => {
+                if let Some((node, id)) = selection(state) {
+                    load_backups(ui, state, &node, &id);
                 }
             }
             _ => {}
@@ -531,6 +538,7 @@ fn java_items_with(state: &State, current: &str) -> Rc<VecModel<SharedString>> {
 
 /// Load `GET …/config` for `id` on `node_id` into the Settings form.
 fn load_settings(ui: &App, state: &mut State, node_id: &str, id: &str) {
+    state.config_target = Some("settings".into());
     state.settings_dirty = false;
     state.settings_saved.clear();
     ui.set_settings_dirty(false);
@@ -545,6 +553,7 @@ fn load_settings(ui: &App, state: &mut State, node_id: &str, id: &str) {
 
 /// Load `GET …/properties` for `id` on `node_id` into the Properties panel.
 fn load_properties(ui: &App, state: &mut State, node_id: &str, id: &str) {
+    state.properties_dirty = false;
     state.properties_saved.clear();
     ui.set_properties_dirty(false);
     ui.set_properties_error("".into());
@@ -569,6 +578,8 @@ fn load_mods(ui: &App, state: &mut State, node_id: &str, id: &str) {
 /// Load `GET …/config` (discord group) for `id` on `node_id` into the Notifications panel.
 fn load_notifications(ui: &App, state: &mut State, node_id: &str, id: &str) {
     state.config_target = Some("notifications".into());
+    state.notif_dirty = false;
+    ui.set_notif_dirty(false);
     ui.set_notif_load_error("".into());
     ui.set_notif_error("".into());
     ui.set_notif_status("".into());
@@ -576,6 +587,125 @@ fn load_notifications(ui: &App, state: &mut State, node_id: &str, id: &str) {
         .cmd_tx
         .send(Cmd::GetConfig(node_id.to_string(), id.to_string()))
         .ok();
+}
+
+/// Load `GET …/backups` for `id` on `node_id` into the Backups panel.
+fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
+    state.backups.clear();
+    state.backup_verify_target = None;
+    ui.set_backups(ModelRc::new(VecModel::from(Vec::<BackupRow>::new())));
+    ui.set_backups_selected_id("".into());
+    ui.set_backups_summary("".into());
+    ui.set_backups_status("".into());
+    ui.set_backups_error("".into());
+    ui.set_backups_loading(true);
+    ui.set_backup_manifest_open(false);
+    ui.set_backup_restore_open(false);
+    clear_backup_progress(ui);
+    state
+        .cmd_tx
+        .send(Cmd::ListBackups(node_id.to_string(), id.to_string()))
+        .ok();
+}
+
+fn short_sha256(sha: &str) -> String {
+    if sha.len() > 12 {
+        sha[..12].to_string()
+    } else {
+        sha.to_string()
+    }
+}
+
+fn backup_phase_label(status: &str) -> &'static str {
+    match status {
+        "queued" => "Queued",
+        "preflight" => "Preflight",
+        "flushing_world" => "Flushing world",
+        "archiving" => "Archiving",
+        "verifying" => "Verifying",
+        "uploading" => "Uploading",
+        "pruning" => "Pruning",
+        "restoring" => "Restoring",
+        "completed" => "Completed",
+        "failed" => "Failed",
+        _ => "Working",
+    }
+}
+
+fn apply_backup_progress(ui: &App, progress: &BackupProgressDto) {
+    let active = !matches!(progress.status.as_str(), "completed" | "failed");
+    ui.set_backup_progress_active(active || progress.error.is_some());
+    ui.set_backup_progress_phase(backup_phase_label(&progress.status).into());
+    let bytes_text = if progress.bytes_total_est > 0 {
+        format!(
+            "{} / {}",
+            format_size(progress.bytes_processed),
+            format_size(progress.bytes_total_est)
+        )
+    } else {
+        format_size(progress.bytes_processed)
+    };
+    ui.set_backup_progress_bytes(bytes_text.into());
+    let item_text = if progress.files_total_est > 0 {
+        format!(
+            "{} / {} files",
+            progress.files_processed, progress.files_total_est
+        )
+    } else {
+        format!("{} files", progress.files_processed)
+    };
+    ui.set_backup_progress_item(item_text.into());
+    let ratio = if progress.bytes_total_est > 0 {
+        (progress.bytes_processed as f32 / progress.bytes_total_est as f32).clamp(0.0, 1.0)
+    } else if progress.files_total_est > 0 {
+        (progress.files_processed as f32 / progress.files_total_est as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ui.set_backup_progress_ratio(ratio);
+    ui.set_backup_progress_error(progress.error.clone().unwrap_or_default().into());
+    ui.set_backups_busy(active);
+}
+
+fn clear_backup_progress(ui: &App) {
+    ui.set_backup_progress_active(false);
+    ui.set_backup_progress_phase("".into());
+    ui.set_backup_progress_bytes("".into());
+    ui.set_backup_progress_item("".into());
+    ui.set_backup_progress_ratio(0.0);
+    ui.set_backup_progress_error("".into());
+    ui.set_backups_busy(false);
+}
+
+fn apply_backup_records(ui: &App, state: &mut State, records: Vec<BackupRecordDto>, total_bytes: u64) {
+    let count = records.len();
+    state.backups = records;
+    let rows: Vec<BackupRow> = state
+        .backups
+        .iter()
+        .map(|r| BackupRow {
+            id: r.id.clone().into(),
+            created_at: r.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string().into(),
+            trigger: r.trigger.clone().into(),
+            mode: r.mode.clone().into(),
+            engine: r.engine.clone().into(),
+            tag: r.tag.clone().unwrap_or_default().into(),
+            pinned: r.pinned,
+            size_label: format_size(r.size_bytes).into(),
+            file_count: r.file_count as i32,
+            sha256_short: short_sha256(&r.sha256).into(),
+            sha256_full: r.sha256.clone().into(),
+            verified: r.verified,
+        })
+        .collect();
+    ui.set_backups(ModelRc::new(VecModel::from(rows)));
+    let summary = format!(
+        "{} · {} backup{}",
+        format_size(total_bytes),
+        count,
+        if count == 1 { "" } else { "s" }
+    );
+    ui.set_backups_summary(summary.into());
 }
 
 /// Read the live Notifications form from Slint properties.
@@ -846,6 +976,11 @@ fn ensure_wizard(state: &Rc<RefCell<State>>) {
         });
     }
     // Move the wizard into State; closures above capture `state` only.
+    {
+        let st = state.borrow();
+        let resolved = theme::resolve_theme(&st.theme_config);
+        apply_theme_to_global(&wizard.global::<Theme<'_>>(), &resolved);
+    }
     state.borrow_mut().wizard = Some(wizard);
 }
 
@@ -905,9 +1040,6 @@ fn ensure_nodes_window(state: &Rc<RefCell<State>>, ui: &App) {
                 });
             let st = state.borrow();
             if let Some(w) = st.nodes_window.as_ref() {
-                w.set_new_name("".into());
-                w.set_new_url("".into());
-                w.set_new_token("".into());
                 w.set_nodes_error("".into());
             }
         });
@@ -934,6 +1066,11 @@ fn ensure_nodes_window(state: &Rc<RefCell<State>>, ui: &App) {
                 .cmd_tx
                 .send(Cmd::ProbeNode(id.to_string()));
         });
+    }
+    {
+        let st = state.borrow();
+        let resolved = theme::resolve_theme(&st.theme_config);
+        apply_theme_to_global(&window.global::<Theme<'_>>(), &resolved);
     }
     state.borrow_mut().nodes_window = Some(window);
 }
@@ -1027,10 +1164,20 @@ fn main() -> Result<(), slint::PlatformError> {
         java_runtimes: Vec::new(),
         mods: Vec::new(),
         mods_filter: String::new(),
+        backups: Vec::new(),
+        backup_verify_target: None,
+        backup_delete_force: false,
         console_filter: String::new(),
         cmd_history: Vec::new(),
         cmd_history_index: -1,
+        theme_config: ThemeConfig::load(),
     }));
+
+    {
+        let st = state.borrow();
+        populate_theme_studio(&ui);
+        apply_theme(&ui, &st, &st.theme_config);
+    }
 
     runtime::spawn(runtime, svc, sel_rx, cmd_rx, msg_tx);
 
@@ -1050,14 +1197,15 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui_weak.clone();
-        ui.on_pick_inst(move |id| {
+        ui.on_pick_inst(move |node_id, id| {
             let state = state.clone();
             let ui_weak = ui_weak.clone();
             let Some(ui) = ui_weak.upgrade() else { return };
+            let node_id = node_id.to_string();
             let id = id.to_string();
             let mut st = state.borrow_mut();
             if st.panel_dirty() {
-                st.pending_switch = Some(id.clone());
+                st.pending_switch = Some((node_id, id));
                 let (title, text, action) = dirty_panel(&st);
                 ui.set_confirm_title(title.into());
                 ui.set_confirm_text(text.into());
@@ -1065,11 +1213,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_confirm_open(true);
                 return;
             }
-            let node = match resolve_node(&st, &id) {
-                Some(n) => n,
-                None => return,
-            };
-            st.select(&ui, &node, &id);
+            st.select(&ui, &node_id, &id);
         });
     }
     {
@@ -1080,25 +1224,29 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui_weak = ui_weak.clone();
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
-            let flat: Vec<String> = st
-                .instances_by_node
-                .values()
-                .flatten()
-                .map(|i| i.id.clone())
-                .collect();
+            let mut flat: Vec<(String, String)> = Vec::new();
+            for node in &st.nodes {
+                let node_id = node.id.to_string();
+                if let Some(list) = st.instances_by_node.get(&node_id) {
+                    for inst in list {
+                        flat.push((node_id.clone(), inst.id.clone()));
+                    }
+                }
+            }
             let n = flat.len();
             if n == 0 {
                 return;
             }
-            let current = st
-                .selected
-                .as_deref()
-                .and_then(|id| flat.iter().position(|x| x == id))
+            let current = selection(&st)
+                .and_then(|(cur_node, cur_id)| {
+                    flat.iter()
+                        .position(|(node, id)| node == &cur_node && id == &cur_id)
+                })
                 .unwrap_or(0) as i64;
             let next = (current + delta as i64).rem_euclid(n as i64) as usize;
-            let id = flat[next].clone();
+            let (node, id) = flat[next].clone();
             if st.panel_dirty() {
-                st.pending_switch = Some(id.clone());
+                st.pending_switch = Some((node, id));
                 let (title, text, action) = dirty_panel(&st);
                 ui.set_confirm_title(title.into());
                 ui.set_confirm_text(text.into());
@@ -1106,10 +1254,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_confirm_open(true);
                 return;
             }
-            let node = match resolve_node(&st, &id) {
-                Some(n) => n,
-                None => return,
-            };
             st.select(&ui, &node, &id);
         });
     }
@@ -1564,6 +1708,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         load_notifications(&ui, &mut st, &node, &id);
                     }
                 }
+                5 => {
+                    if let Some((node, id)) = selection(&st) {
+                        load_backups(&ui, &mut st, &node, &id);
+                    }
+                }
                 _ => {}
             }
         });
@@ -1588,6 +1737,23 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 "remove-node" => {
                     st.cmd_tx.send(Cmd::RemoveNode(target)).ok();
+                }
+                "delete-backup" => {
+                    let node = ui.get_confirm_node().to_string();
+                    let force = st.backup_delete_force;
+                    st.backup_delete_force = false;
+                    if let Some(instance) = st.selected.clone() {
+                        ui.set_backups_busy(true);
+                        ui.set_backups_error("".into());
+                        st.cmd_tx
+                            .send(Cmd::DeleteBackup {
+                                node,
+                                instance,
+                                backup_id: target,
+                                force,
+                            })
+                            .ok();
+                    }
                 }
                 "discard-settings" => {
                     st.settings_dirty = false;
@@ -1621,9 +1787,370 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui_weak = ui_weak.clone();
             let mut st = state.borrow_mut();
             st.pending_switch = None;
+            st.pending_tab = None;
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_confirm_open(false);
             }
+        });
+    }
+
+    // --- BackupsView callbacks ---
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_trigger(move |mode, engine, tag| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let Some((node, instance)) = selection(&st) else { return };
+            let tag_opt = {
+                let trimmed = tag.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            };
+            ui.set_backups_busy(true);
+            ui.set_backups_error("".into());
+            ui.set_backups_status("Starting backup…".into());
+            st.cmd_tx
+                .send(Cmd::TriggerBackup {
+                    node,
+                    instance,
+                    mode: mode.to_string(),
+                    engine: engine.to_string(),
+                    tag: tag_opt,
+                })
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_prune(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let Some((node, instance)) = selection(&st) else { return };
+            ui.set_backups_busy(true);
+            ui.set_backups_error("".into());
+            ui.set_backups_status("Pruning backups…".into());
+            st.cmd_tx
+                .send(Cmd::PruneBackups {
+                    node,
+                    instance,
+                    dry_run: false,
+                })
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_refresh(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, instance)) = selection(&st) else { return };
+            load_backups(&ui, &mut st, &node, &instance);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_toggle_pin(move |backup_id, current_pinned| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let Some((node, instance)) = selection(&st) else { return };
+            ui.set_backups_busy(true);
+            ui.set_backups_error("".into());
+            st.cmd_tx
+                .send(Cmd::PinBackup {
+                    node,
+                    instance,
+                    backup_id: backup_id.to_string(),
+                    pinned: !current_pinned,
+                })
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_inspect_manifest(move |backup_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, instance)) = selection(&st) else { return };
+            st.backup_verify_target = None;
+            ui.set_backups_selected_id(backup_id.clone());
+            ui.set_backup_manifest_open(true);
+            ui.set_backup_manifest_loading(true);
+            ui.set_backup_manifest_id(backup_id.clone());
+            st.cmd_tx
+                .send(Cmd::GetBackupManifest(node, instance, backup_id.to_string()))
+                .ok();
+        });
+    }
+    {
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_close_manifest(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_backup_manifest_open(false);
+                ui.set_backups_selected_id("".into());
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_verify(move |backup_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, instance)) = selection(&st) else { return };
+            st.backup_verify_target = Some(backup_id.to_string());
+            ui.set_backups_error("".into());
+            ui.set_backups_status(format!("Verifying manifest for {backup_id}…").into());
+            st.cmd_tx
+                .send(Cmd::GetBackupManifest(node, instance, backup_id.to_string()))
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_download(move |backup_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let Some((node, instance)) = selection(&st) else { return };
+            ui.set_backups_error("".into());
+            st.cmd_tx
+                .send(Cmd::GetBackupDownloadUrl(
+                    node,
+                    instance,
+                    backup_id.to_string(),
+                ))
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_request_restore(move |backup_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let id_str = backup_id.to_string();
+            let (ts, sha) = st
+                .backups
+                .iter()
+                .find(|r| r.id == id_str)
+                .map(|r| {
+                    (
+                        r.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                        r.sha256.clone(),
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), String::new()));
+            ui.set_backup_restore_id(backup_id);
+            ui.set_backup_restore_ts(ts.into());
+            ui.set_backup_restore_sha256(sha.into());
+            ui.set_backup_restore_pre_snapshot(true);
+            ui.set_backup_restore_restart_after(false);
+            ui.set_backup_restore_open(true);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_confirm_restore(move |backup_id, pre_snapshot, restart_after| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            let Some((node, instance)) = selection(&st) else { return };
+            ui.set_backup_restore_open(false);
+            ui.set_backups_busy(true);
+            ui.set_backups_error("".into());
+            ui.set_backups_status(format!("Starting restore of {backup_id}…").into());
+            st.cmd_tx
+                .send(Cmd::RestoreBackup {
+                    node,
+                    instance,
+                    backup_id: backup_id.to_string(),
+                    skip_safety_snapshot: !pre_snapshot,
+                    restart_after,
+                })
+                .ok();
+        });
+    }
+    {
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_cancel_restore(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_backup_restore_open(false);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_request_delete(move |backup_id, pinned| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, _)) = selection(&st) else { return };
+            st.backup_delete_force = pinned;
+            ui.set_confirm_title("Delete Backup?".into());
+            ui.set_confirm_text(
+                if pinned {
+                    format!(
+                        "Backup {backup_id} is pinned. Force-delete it permanently?"
+                    )
+                } else {
+                    format!("Delete backup {backup_id} permanently?")
+                }
+                .into(),
+            );
+            ui.set_confirm_action("delete-backup".into());
+            ui.set_confirm_id(backup_id);
+            ui.set_confirm_node(node.into());
+            ui.set_confirm_open(true);
+        });
+    }
+
+    // --- embedded NodesView callbacks ---
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_nodes_add(move |name, url, token| {
+            let _ = state.borrow_mut().cmd_tx.send(Cmd::AddNode {
+                name: name.to_string(),
+                url: url.to_string(),
+                token: token.to_string(),
+            });
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_nodes_view_error("".into());
+            }
+        });
+    }
+    {
+        let ui_weak = ui_weak.clone();
+        ui.on_nodes_remove(move |id| {
+            let id = id.to_string();
+            let Some(ui) = ui_weak.upgrade() else { return };
+            ui.set_confirm_title(format!("Remove node '{id}'?").into());
+            ui.set_confirm_text(
+                "Removing a node forgets its registry entry. The daemon itself keeps running. Continue?"
+                    .into(),
+            );
+            ui.set_confirm_action("remove-node".into());
+            ui.set_confirm_id(id.into());
+            ui.set_confirm_open(true);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_nodes_retry(move |id| {
+            let _ = state.borrow_mut().cmd_tx.send(Cmd::ProbeNode(id.to_string()));
+        });
+    }
+
+    // --- Theme Studio callbacks ---
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_engine(move |engine| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.engine = if engine == "hct" {
+                ThemeEngine::Hct
+            } else {
+                ThemeEngine::Preset
+            };
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_preset(move |preset_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.engine = ThemeEngine::Preset;
+            st.theme_config.preset_id = preset_id.to_string();
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_accent(move |accent_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.accent_id = accent_id.to_string();
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_set_seed_hex(move |hex| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if parse_hex(&hex).is_none() {
+                return;
+            }
+            let mut st = state.borrow_mut();
+            st.theme_config.engine = ThemeEngine::Hct;
+            st.theme_config.seed_hex = hex.to_string();
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_variant(move |variant| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.scheme_variant = SchemeVariant::from_str_lossy(&variant);
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_mode(move |mode| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.mode = ThemeMode::from_str_lossy(&mode);
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_contrast(move |contrast| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.contrast = ContrastLevel::from_str_lossy(&contrast);
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_toggle_reduced_motion(move |reduced| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.reduced_motion = reduced;
+            save_and_apply_theme(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_theme_select_font_scale(move |label| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.theme_config.font_scale = match label.as_str() {
+                "90%" => 0.9,
+                "110%" => 1.1,
+                _ => 1.0,
+            };
+            save_and_apply_theme(&ui, &st);
         });
     }
 
@@ -1640,7 +2167,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 messages.push(msg);
             }
             for msg in messages {
-                let is_error = matches!(&msg, UiMsg::Error(_));
                 match msg {
                     UiMsg::Instances(list) => st.apply_instances(&ui, list),
                     UiMsg::NodeState(node_id, state_) => {
@@ -1673,10 +2199,17 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_daemon_info("daemon offline".into());
                     }
                     UiMsg::WsState(live) => ui.set_ws_live(live),
-                    UiMsg::Lines { instance, lines } => {
-                        if st.selected.as_deref() == Some(instance.as_str()) {
+                    UiMsg::Lines {
+                        node_id,
+                        instance,
+                        lines,
+                    } => {
+                        if st.selected_node.as_deref() == Some(node_id.as_str())
+                            && st.selected.as_deref() == Some(instance.as_str())
+                        {
                             for line in lines {
-                                st.pending.push_back((instance.clone(), line));
+                                st.pending
+                                    .push_back((node_id.clone(), instance.clone(), line));
                             }
                             // Keep only the newest ~5 bursts if the UI lags.
                             while st.pending.len() > 5_000 {
@@ -1685,13 +2218,26 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     UiMsg::Notice(text) | UiMsg::Error(text) => {
-                        ui.set_status(text.clone().into());
+                        ui.set_status(text.into());
+                    }
+                    UiMsg::NodeAdded(Ok(msg)) => {
+                        ui.set_status(msg.into());
+                        ui.set_nodes_new_name("".into());
+                        ui.set_nodes_new_url("".into());
+                        ui.set_nodes_new_token("".into());
+                        ui.set_nodes_view_error("".into());
                         if let Some(win) = st.nodes_window.as_ref() {
-                            if is_error {
-                                win.set_nodes_error(text.clone().into());
-                            } else {
-                                win.set_nodes_error("".into());
-                            }
+                            win.set_new_name("".into());
+                            win.set_new_url("".into());
+                            win.set_new_token("".into());
+                            win.set_nodes_error("".into());
+                        }
+                    }
+                    UiMsg::NodeAdded(Err(e)) => {
+                        ui.set_status(e.clone().into());
+                        ui.set_nodes_view_error(e.clone().into());
+                        if let Some(win) = st.nodes_window.as_ref() {
+                            win.set_nodes_error(e.into());
                         }
                     }
                     UiMsg::InstanceAdded(Ok(())) => {
@@ -1928,6 +2474,186 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         st.scan_target = None;
                     }
+                    UiMsg::BackupsFetched(Ok(resp)) => {
+                        ui.set_backups_loading(false);
+                        ui.set_backups_error("".into());
+                        apply_backup_records(&ui, &mut st, resp.records, resp.total_bytes);
+                        if let Some(job) = resp.active_job {
+                            apply_backup_progress(&ui, &job);
+                        } else {
+                            clear_backup_progress(&ui);
+                        }
+                    }
+                    UiMsg::BackupsFetched(Err(e)) => {
+                        ui.set_backups_loading(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupTriggered(Ok(progress)) => {
+                        ui.set_backup_trigger_tag("".into());
+                        ui.set_backups_status("Backup queued.".into());
+                        apply_backup_progress(&ui, &progress);
+                    }
+                    UiMsg::BackupTriggered(Err(e)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupManifestFetched(Ok(manifest)) => {
+                        let rec = manifest.record;
+                        if st.backup_verify_target.as_deref() == Some(rec.id.as_str()) {
+                            st.backup_verify_target = None;
+                            let state_str = if rec.verified {
+                                "verified"
+                            } else {
+                                "unverified"
+                            };
+                            ui.set_backups_status(
+                                format!(
+                                    "Backup {} ({}) · sha256: {}",
+                                    rec.id,
+                                    state_str,
+                                    short_sha256(&rec.sha256)
+                                )
+                                .into(),
+                            );
+                        } else {
+                            ui.set_backup_manifest_loading(false);
+                            ui.set_backup_manifest_id(rec.id.into());
+                            ui.set_backup_manifest_worlds(rec.world_names.join(", ").into());
+                            ui.set_backup_manifest_sha256(rec.sha256.into());
+                            let remotes = rec
+                                .remote_uploads
+                                .iter()
+                                .map(|u| format!("{}: {}", u.target_name, u.status))
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            ui.set_backup_manifest_remotes(remotes.into());
+                            ui.set_backup_manifest_mod_count(rec.mod_hashes.len() as i32);
+                            let mod_rows: Vec<BackupModHashRow> = rec
+                                .mod_hashes
+                                .into_iter()
+                                .map(|m| BackupModHashRow {
+                                    filename: m.filename.into(),
+                                    sha256_short: short_sha256(&m.sha256).into(),
+                                    size_label: format_size(m.size_bytes).into(),
+                                })
+                                .collect();
+                            ui.set_backup_manifest_mods(ModelRc::new(VecModel::from(mod_rows)));
+                        }
+                    }
+                    UiMsg::BackupManifestFetched(Err(e)) => {
+                        st.backup_verify_target = None;
+                        ui.set_backup_manifest_loading(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupPinned(Ok(rec)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_status(
+                            format!(
+                                "Backup {} {}.",
+                                rec.id,
+                                if rec.pinned { "pinned" } else { "unpinned" }
+                            )
+                            .into(),
+                        );
+                        if let Some((node, instance)) = selection(&st) {
+                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+                        }
+                    }
+                    UiMsg::BackupPinned(Err(e)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupDeleted(Ok(id)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_status(format!("Deleted backup {id}.").into());
+                        if ui.get_backup_manifest_id().as_str() == id {
+                            ui.set_backup_manifest_open(false);
+                        }
+                        if let Some((node, instance)) = selection(&st) {
+                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+                        }
+                    }
+                    UiMsg::BackupDeleted(Err(e)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupRestoreStarted(Ok(progress)) => {
+                        ui.set_backups_status("Restore started…".into());
+                        apply_backup_progress(&ui, &progress);
+                    }
+                    UiMsg::BackupRestoreStarted(Err(e)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupsPruned(Ok(report)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_status(
+                            format!(
+                                "Pruned {} backup(s), reclaimed {}.",
+                                report.evicted_ids.len(),
+                                format_size(report.reclaimed_bytes)
+                            )
+                            .into(),
+                        );
+                        if let Some((node, instance)) = selection(&st) {
+                            st.cmd_tx.send(Cmd::ListBackups(node, instance)).ok();
+                        }
+                    }
+                    UiMsg::BackupsPruned(Err(e)) => {
+                        ui.set_backups_busy(false);
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupDownloadUrl(Ok(url)) => {
+                        let copied = st
+                            .clipboard
+                            .as_mut()
+                            .and_then(|cb| cb.set_text(url.clone()).ok())
+                            .is_some();
+                        if copied {
+                            ui.set_backups_status(
+                                format!("Download URL copied: {url}").into(),
+                            );
+                        } else {
+                            ui.set_backups_status(format!("Download URL: {url}").into());
+                        }
+                    }
+                    UiMsg::BackupDownloadUrl(Err(e)) => {
+                        ui.set_backups_error(e.into());
+                    }
+                    UiMsg::BackupProgress { node_id, progress } => {
+                        if selection(&st).as_ref()
+                            == Some(&(node_id, progress.instance_id.clone()))
+                        {
+                            apply_backup_progress(&ui, &progress);
+                        }
+                    }
+                    UiMsg::BackupCompleted {
+                        node_id,
+                        instance_id,
+                        backup_id,
+                        success,
+                        error,
+                        ..
+                    } => {
+                        if selection(&st).as_ref() == Some(&(node_id.clone(), instance_id.clone()))
+                        {
+                            clear_backup_progress(&ui);
+                            if success {
+                                let label = backup_id.unwrap_or_else(|| "job".into());
+                                ui.set_backups_status(
+                                    format!("Backup operation completed ({label}).").into(),
+                                );
+                                ui.set_backups_error("".into());
+                            } else {
+                                ui.set_backups_error(
+                                    error.unwrap_or_else(|| "Backup operation failed.".into()).into(),
+                                );
+                            }
+                            if ui.get_settings_tab() == 5 {
+                                st.cmd_tx.send(Cmd::ListBackups(node_id, instance_id)).ok();
+                            }
+                        }
+                    }
                 }
             }
             st.drain_ring(400);
@@ -2059,6 +2785,162 @@ fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
 }
 
+fn slint_color((r, g, b): (u8, u8, u8)) -> slint::Color {
+    slint::Color::from_rgb_u8(r, g, b)
+}
+
+fn apply_theme_to_global(t: &Theme<'_>, r: &ResolvedTheme) {
+    t.set_is_dark(r.is_dark);
+    t.set_reduced_motion(r.reduced_motion);
+    if r.reduced_motion {
+        t.set_anim_fast(0);
+        t.set_anim_med(0);
+        t.set_anim_slow(0);
+    } else {
+        t.set_anim_fast(150);
+        t.set_anim_med(250);
+        t.set_anim_slow(350);
+    }
+
+    let s = r.font_scale;
+    t.set_display_sm(24.0 * s);
+    t.set_headline_sm(18.0 * s);
+    t.set_title_lg(15.0 * s);
+    t.set_title_md(12.5 * s);
+    t.set_body_lg(10.5 * s);
+    t.set_body_md(9.5 * s);
+    t.set_label_lg(10.0 * s);
+    t.set_label_sm(8.5 * s);
+
+    t.set_primary(slint_color(r.primary));
+    t.set_on_primary(slint_color(r.on_primary));
+    t.set_primary_container(slint_color(r.primary_container));
+    t.set_on_primary_container(slint_color(r.on_primary_container));
+
+    t.set_secondary(slint_color(r.secondary));
+    t.set_on_secondary(slint_color(r.on_secondary));
+    t.set_secondary_container(slint_color(r.secondary_container));
+    t.set_on_secondary_container(slint_color(r.on_secondary_container));
+
+    t.set_tertiary(slint_color(r.tertiary));
+    t.set_on_tertiary(slint_color(r.on_tertiary));
+    t.set_tertiary_container(slint_color(r.tertiary_container));
+    t.set_on_tertiary_container(slint_color(r.on_tertiary_container));
+
+    t.set_surface(slint_color(r.surface));
+    t.set_surface_dim(slint_color(r.surface_dim));
+    t.set_surface_bright(slint_color(r.surface_bright));
+    t.set_surface_container_lowest(slint_color(r.surface_container_lowest));
+    t.set_surface_container_low(slint_color(r.surface_container_low));
+    t.set_surface_container(slint_color(r.surface_container));
+    t.set_surface_container_high(slint_color(r.surface_container_high));
+    t.set_surface_container_highest(slint_color(r.surface_container_highest));
+
+    t.set_on_surface(slint_color(r.on_surface));
+    t.set_on_surface_variant(slint_color(r.on_surface_variant));
+    t.set_outline(slint_color(r.outline));
+    t.set_outline_variant(slint_color(r.outline_variant));
+    t.set_inverse_surface(slint_color(r.inverse_surface));
+    t.set_inverse_on_surface(slint_color(r.inverse_on_surface));
+
+    t.set_error(slint_color(r.error));
+    t.set_on_error(slint_color(r.on_error));
+    t.set_error_container(slint_color(r.error_container));
+    t.set_on_error_container(slint_color(r.on_error_container));
+
+    t.set_status_online(slint_color(r.status_online));
+    t.set_status_starting(slint_color(r.status_starting));
+    t.set_status_stopping(slint_color(r.status_stopping));
+    t.set_status_offline(slint_color(r.status_offline));
+    t.set_status_crashed(slint_color(r.status_crashed));
+    t.set_status_unresponsive(slint_color(r.status_unresponsive));
+
+    t.set_metric_cpu(slint_color(r.metric_cpu));
+    t.set_metric_ram(slint_color(r.metric_ram));
+    t.set_metric_tps(slint_color(r.metric_tps));
+
+    t.set_log_info(slint_color(r.log_info));
+    t.set_log_warn(slint_color(r.log_warn));
+    t.set_log_error(slint_color(r.log_error));
+    t.set_log_debug(slint_color(r.log_debug));
+    t.set_selection_bg(slint_color(r.selection_bg));
+}
+
+fn populate_theme_studio(ui: &App) {
+    let presets: Vec<ThemePresetRow> = PRESETS
+        .iter()
+        .map(|p| ThemePresetRow {
+            id: p.id.into(),
+            name: p.name.into(),
+            family: p.family.into(),
+            is_dark: p.is_dark,
+            supports_accents: p.supports_accents,
+            preview_surface: slint_color(parse_hex(p.preview_surface).unwrap_or((30, 30, 46))),
+            preview_primary: slint_color(parse_hex(p.preview_primary).unwrap_or((203, 166, 247))),
+            preview_secondary: slint_color(parse_hex(p.preview_secondary).unwrap_or((137, 180, 250))),
+            preview_tertiary: slint_color(parse_hex(p.preview_tertiary).unwrap_or((148, 226, 213))),
+        })
+        .collect();
+    ui.set_theme_presets(ModelRc::new(VecModel::from(presets)));
+
+    let accents: Vec<ThemeAccentRow> = CATPPUCCIN_ACCENTS
+        .iter()
+        .map(|a| ThemeAccentRow {
+            id: a.id.into(),
+            name: a.name.into(),
+            swatch: slint_color(parse_hex(a.mocha).unwrap_or((203, 166, 247))),
+        })
+        .collect();
+    ui.set_theme_accents(ModelRc::new(VecModel::from(accents)));
+}
+
+fn apply_theme(ui: &App, st: &State, cfg: &ThemeConfig) {
+    let resolved = theme::resolve_theme(cfg);
+    apply_theme_to_global(&ui.global::<Theme<'_>>(), &resolved);
+    if let Some(w) = st.wizard.as_ref() {
+        apply_theme_to_global(&w.global::<Theme<'_>>(), &resolved);
+    }
+    if let Some(n) = st.nodes_window.as_ref() {
+        apply_theme_to_global(&n.global::<Theme<'_>>(), &resolved);
+    }
+    ui.set_theme_contrast_grade(resolved.contrast_grade.into());
+    ui.set_theme_engine(
+        match cfg.engine {
+            ThemeEngine::Preset => "preset",
+            ThemeEngine::Hct => "hct",
+        }
+        .into(),
+    );
+    ui.set_theme_preset_id(cfg.preset_id.clone().into());
+    ui.set_theme_accent_id(cfg.accent_id.clone().into());
+    let supports_accents = PRESETS
+        .iter()
+        .find(|p| p.id == cfg.preset_id)
+        .map(|p| p.supports_accents)
+        .unwrap_or(false);
+    ui.set_theme_preset_supports_accents(supports_accents);
+    ui.set_theme_seed_hex(cfg.seed_hex.clone().into());
+    ui.set_theme_scheme_variant(cfg.scheme_variant.as_str().into());
+    ui.set_theme_mode(cfg.mode.as_str().into());
+    ui.set_theme_contrast(cfg.contrast.as_str().into());
+    ui.set_theme_reduced_motion(cfg.reduced_motion);
+    let scale_label = if cfg.font_scale < 0.95 {
+        "90%"
+    } else if cfg.font_scale > 1.05 {
+        "110%"
+    } else {
+        "100%"
+    };
+    ui.set_theme_font_scale_label(scale_label.into());
+}
+
+fn save_and_apply_theme(ui: &App, st: &State) {
+    apply_theme(ui, st, &st.theme_config);
+    if let Err(e) = st.theme_config.save() {
+        eprintln!("minewrap-gui: save theme.json: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2119,5 +3001,15 @@ mod tests {
         assert_eq!(format_size(1500), "1.5 KiB");
         assert_eq!(format_size(1_500_000), "1.4 MiB");
         assert_eq!(format_size(1_500_000_000), "1.4 GiB");
+    }
+
+    #[test]
+    fn backup_helpers_format_sha_and_phase() {
+        assert_eq!(short_sha256("abcdef0123456789"), "abcdef012345");
+        assert_eq!(short_sha256("abc"), "abc");
+        assert_eq!(backup_phase_label("flushing_world"), "Flushing world");
+        assert_eq!(backup_phase_label("archiving"), "Archiving");
+        assert_eq!(backup_phase_label("restoring"), "Restoring");
+        assert_eq!(backup_phase_label("unknown_phase"), "Working");
     }
 }

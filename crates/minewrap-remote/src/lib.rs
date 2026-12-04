@@ -24,8 +24,13 @@ pub struct RemoteClient {
 
 impl RemoteClient {
     pub fn new(base: String, token: String) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
+            http,
             base: base.trim_end_matches('/').to_string(),
             token,
         }
@@ -131,9 +136,7 @@ impl RemoteClient {
             .send()
             .await
             .map_err(|e| MinewrapError::offline(e.to_string()))?;
-        resp.json()
-            .await
-            .map_err(|e| MinewrapError::offline(e.to_string()))
+        self.json_typed(resp).await
     }
 
     /// `GET /api/v1/instances` — typed.
@@ -412,6 +415,166 @@ impl RemoteClient {
         self.json_typed(resp).await
     }
 
+    // --- Backup endpoints ---
+
+    /// `GET /api/v1/instances/{id}/backups` — list backups + active job.
+    pub async fn list_backups(
+        &self,
+        instance_id: &str,
+    ) -> Result<types::BackupListResponse, MinewrapError> {
+        let url = format!("{}/api/v1/instances/{instance_id}/backups", self.base);
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `POST /api/v1/instances/{id}/backups` — trigger a backup job.
+    pub async fn trigger_backup(
+        &self,
+        instance_id: &str,
+        req: &types::TriggerBackupRequest,
+    ) -> Result<types::BackupProgressDto, MinewrapError> {
+        let url = format!("{}/api/v1/instances/{instance_id}/backups", self.base);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `GET /api/v1/instances/{id}/backups/{backup_id}` — fetch full manifest/record.
+    pub async fn get_backup_manifest(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+    ) -> Result<types::BackupManifestDto, MinewrapError> {
+        let url = format!(
+            "{}/api/v1/instances/{instance_id}/backups/{backup_id}",
+            self.base
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `DELETE /api/v1/instances/{id}/backups/{backup_id}?force={force}`.
+    pub async fn delete_backup(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        force: bool,
+    ) -> Result<(), MinewrapError> {
+        let url = format!(
+            "{}/api/v1/instances/{instance_id}/backups/{backup_id}?force={force}",
+            self.base
+        );
+        let resp = self
+            .http
+            .delete(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 401 {
+            return Err(MinewrapError::unauthorised("401 from remote"));
+        }
+        if status == 404 {
+            return Err(MinewrapError::gone("404 from remote"));
+        }
+        if status >= 400 {
+            let detail = self
+                .error_detail(resp)
+                .await
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(MinewrapError::invalid(detail));
+        }
+        Ok(())
+    }
+
+    /// `PATCH /api/v1/instances/{id}/backups/{backup_id}` — update pin/tag.
+    pub async fn pin_backup(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        pinned: bool,
+        tag: Option<Option<String>>,
+    ) -> Result<types::BackupRecordDto, MinewrapError> {
+        let url = format!(
+            "{}/api/v1/instances/{instance_id}/backups/{backup_id}",
+            self.base
+        );
+        let body = types::PatchBackupRequest {
+            tag,
+            pinned: Some(pinned),
+        };
+        let resp = self
+            .http
+            .patch(&url)
+            .header("Authorization", self.auth_header())
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `POST /api/v1/instances/{id}/backups/{backup_id}/restore` — start restore.
+    pub async fn restore_backup(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        req: &types::RestoreBackupRequest,
+    ) -> Result<types::BackupProgressDto, MinewrapError> {
+        let url = format!(
+            "{}/api/v1/instances/{instance_id}/backups/{backup_id}/restore",
+            self.base
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
+    /// `POST /api/v1/instances/{id}/backups/prune?dry_run={dry_run}`.
+    pub async fn prune_backups(
+        &self,
+        instance_id: &str,
+        dry_run: bool,
+    ) -> Result<types::PruneReportDto, MinewrapError> {
+        let url = format!(
+            "{}/api/v1/instances/{instance_id}/backups/prune?dry_run={dry_run}",
+            self.base
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
     /// Health with a connect/response timeout (used by the GUI's
     /// auto-spawn probe).
     pub async fn health_timeout(
@@ -503,13 +666,10 @@ impl RemoteClient {
         MinewrapError,
     > {
         use tokio_tungstenite::tungstenite::protocol::Message;
-        let req = self.ws_request(&self.events_ws_url());
-        let (stream, response) = tokio_tungstenite::connect_async(req)
+        let req = self.ws_request(&self.events_ws_url())?;
+        let (stream, _) = tokio_tungstenite::connect_async(req)
             .await
-            .map_err(|e| MinewrapError::offline(format!("events ws: {e}")))?;
-        if response.status().as_u16() == 401 {
-            return Err(MinewrapError::unauthorised("ws 401"));
-        }
+            .map_err(|e| Self::map_ws_err("events ws", e))?;
         Ok((stream, Message::Text("hello".into())))
     }
 
@@ -523,20 +683,31 @@ impl RemoteClient {
         >,
         MinewrapError,
     > {
-        let req = self.ws_request(&self.console_ws_url(instance_id));
-        let (stream, response) = tokio_tungstenite::connect_async(req)
+        let req = self.ws_request(&self.console_ws_url(instance_id))?;
+        let (stream, _) = tokio_tungstenite::connect_async(req)
             .await
-            .map_err(|e| MinewrapError::offline(format!("console ws: {e}")))?;
-        if response.status().as_u16() == 401 {
-            return Err(MinewrapError::unauthorised("ws 401"));
-        }
+            .map_err(|e| Self::map_ws_err("console ws", e))?;
         Ok(stream)
+    }
+
+    fn map_ws_err(context: &str, err: tokio_tungstenite::tungstenite::Error) -> MinewrapError {
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(ref resp)
+                if resp.status().as_u16() == 401 =>
+            {
+                MinewrapError::unauthorised("ws 401")
+            }
+            _ => MinewrapError::offline(format!("{context}: {err}")),
+        }
     }
 
     /// Build a handshake request carrying the bearer token. v1.9.3
     /// passed a bare URL (no headers — the daemon would 401); the
     /// request now carries the full WS handshake header set.
-    fn ws_request(&self, url: &str) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    fn ws_request(
+        &self,
+        url: &str,
+    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, MinewrapError> {
         use tokio_tungstenite::tungstenite::handshake::client::generate_key;
         use tokio_tungstenite::tungstenite::http::Request;
         let host = self
@@ -553,6 +724,26 @@ impl RemoteClient {
             .header("Sec-WebSocket-Key", generate_key())
             .header("Authorization", self.auth_header())
             .body(())
-            .expect("ws request")
+            .map_err(|e| MinewrapError::invalid(format!("ws request: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_request_rejects_invalid_url_and_token_without_panic() {
+        let bad_url = RemoteClient::new("http://bad host".into(), "tok".into());
+        let err = bad_url
+            .ws_request(&bad_url.console_ws_url("s"))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid");
+
+        let bad_token = RemoteClient::new("http://127.0.0.1:8390".into(), "bad\ntoken".into());
+        let err = bad_token
+            .ws_request(&bad_token.console_ws_url("s"))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid");
     }
 }

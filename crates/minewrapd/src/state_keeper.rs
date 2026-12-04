@@ -58,30 +58,69 @@ impl InstanceManager {
             m.last_error = None;
         }
         let prev = m.state.snapshot().process;
-        let mut status = ProcessStatus {
-            state,
-            pid: prev.pid,
-            started_at: prev.started_at,
-            stopped_at: prev.stopped_at,
-            exit_code: prev.exit_code,
-            requested_stop: matches!(state, ProcessState::Stopping),
-            forced_stop: prev.forced_stop,
-            restart_count: prev.restart_count,
-            crash_count: prev.crash_count,
-            uptime_seconds: None,
-        };
-        if matches!(state, ProcessState::Starting | ProcessState::Online)
-            && status.started_at.is_none()
+        let started_at = if matches!(state, ProcessState::Starting | ProcessState::Online)
+            && prev.started_at.is_none()
         {
-            status.started_at = Some(now);
-            status.stopped_at = None;
-        }
-        if matches!(state, ProcessState::Offline | ProcessState::Crashed) {
-            status.stopped_at = Some(now);
-            if sc.reason.contains("requested") {
-                status.requested_stop = true;
-            }
-        }
+            Some(now)
+        } else {
+            prev.started_at
+        };
+        let stopped_at = if matches!(state, ProcessState::Offline | ProcessState::Crashed) {
+            Some(now)
+        } else if matches!(state, ProcessState::Starting | ProcessState::Online) {
+            None
+        } else {
+            prev.stopped_at
+        };
+        let uptime_seconds = started_at
+            .filter(|_| {
+                matches!(
+                    state,
+                    ProcessState::Starting | ProcessState::Online | ProcessState::Stopping
+                )
+            })
+            .map(|t| (now - t).num_milliseconds().max(0) as f64 / 1000.0);
+        let crash_count = if state == ProcessState::Crashed {
+            prev.crash_count.saturating_add(1)
+        } else if state == ProcessState::Starting && prev.state == ProcessState::Offline {
+            0
+        } else {
+            prev.crash_count
+        };
+        let restart_count = if state == ProcessState::Starting && prev.state == ProcessState::Crashed
+        {
+            prev.restart_count.saturating_add(1)
+        } else if state == ProcessState::Starting && prev.state == ProcessState::Offline {
+            0
+        } else {
+            prev.restart_count
+        };
+        let status = ProcessStatus {
+            state,
+            pid: if matches!(state, ProcessState::Offline | ProcessState::Crashed) {
+                None
+            } else {
+                prev.pid
+            },
+            started_at,
+            stopped_at,
+            exit_code: if matches!(state, ProcessState::Starting) {
+                None
+            } else {
+                prev.exit_code
+            },
+            requested_stop: matches!(state, ProcessState::Stopping)
+                || (matches!(state, ProcessState::Offline | ProcessState::Crashed)
+                    && sc.reason.contains("requested")),
+            forced_stop: if state == ProcessState::Starting {
+                false
+            } else {
+                prev.forced_stop
+            },
+            restart_count,
+            crash_count,
+            uptime_seconds,
+        };
         if state == ProcessState::Starting {
             // Fresh boot: stale probe failures must not mark the new run
             // `unresponsive` before its first probe lands.
@@ -119,6 +158,7 @@ mod tests {
             restart: Default::default(),
             rcon: None,
             discord: Default::default(),
+            backup: Default::default(),
         }
     }
 

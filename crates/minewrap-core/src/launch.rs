@@ -165,7 +165,7 @@ fn extract_json_string(text: &str, key: &str) -> Option<String> {
         return None;
     }
     let end = after[1..].find('"')?;
-    Some(after[1..end].to_string())
+    Some(after[1..1 + end].to_string())
 }
 
 /// Minimal zip reader: walk the central directory for `path`.
@@ -195,22 +195,25 @@ fn find_zip_entry(zip: &[u8], wanted: &str) -> Option<Vec<u8>> {
         let name_len = u16::from_le_bytes([zip[p + 28], zip[p + 29]]) as usize;
         let extra_len = u16::from_le_bytes([zip[p + 30], zip[p + 31]]) as usize;
         let comment_len = u16::from_le_bytes([zip[p + 32], zip[p + 33]]) as usize;
-        let header = p + 46;
-        let name = std::str::from_utf8(&zip[header..header + name_len]).ok()?;
+        let header = p.checked_add(46)?;
+        let name_end = header.checked_add(name_len)?;
+        let name_bytes = zip.get(header..name_end)?;
+        let name = std::str::from_utf8(name_bytes).ok()?;
         if name == wanted && method == 0 {
             // Stored (method 0) — local header at the offset.
             let lo =
                 u32::from_le_bytes([zip[p + 42], zip[p + 43], zip[p + 44], zip[p + 45]]) as usize;
-            if lo + 30 <= zip.len() && &zip[lo..lo + 4] == b"PK\x03\x04" {
+            let lo_end = lo.checked_add(30)?;
+            if lo_end <= zip.len() && &zip[lo..lo + 4] == b"PK\x03\x04" {
                 let lname = u16::from_le_bytes([zip[lo + 26], zip[lo + 27]]) as usize;
                 let lextra = u16::from_le_bytes([zip[lo + 28], zip[lo + 29]]) as usize;
-                let start = lo + 30 + lname + lextra;
-                let end = (start + compressed_size).min(zip.len());
-                return Some(zip[start..end].to_vec());
+                let start = lo_end.checked_add(lname)?.checked_add(lextra)?;
+                let end = start.saturating_add(compressed_size).min(zip.len());
+                return zip.get(start..end).map(|s| s.to_vec());
             }
             return None;
         }
-        p = header + name_len + extra_len + comment_len;
+        p = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
     }
     None
 }
@@ -373,5 +376,17 @@ mod tests {
         assert!(r.has_server_properties && r.has_world);
         assert!(!r.has_eula);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_json_string_and_corrupt_zip_do_not_panic() {
+        assert_eq!(extract_json_string(r#"{"id":"1.20.4"}"#, "id").as_deref(), Some("1.20.4"));
+        assert_eq!(extract_json_string(r#"{"id":""}"#, "id").as_deref(), Some(""));
+        // Truncated EOCD / central directory must return None, never panic.
+        let mut corrupt = b"PK\x01\x02".to_vec();
+        corrupt.resize(60, 0xFF);
+        corrupt.extend_from_slice(b"PK\x05\x06");
+        corrupt.resize(corrupt.len() + 20, 0);
+        assert_eq!(find_zip_entry(&corrupt, "version.json"), None);
     }
 }

@@ -15,12 +15,16 @@
 //! D5: one shared `reqwest::Client` for the whole daemon (also used by
 //! the `/discord/test` route) instead of a client per push.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use minewrap_core::events::{Event, WILDCARD};
-use minewrap_core::{Notifier, build_state_change_embed};
+use minewrap_core::backup::{BackupStatus, BackupTrigger};
+use minewrap_core::events::{BackupCompletedEvent, Event, WILDCARD};
+use minewrap_core::{
+    Notifier, build_backup_completed_embed, build_backup_failed_embed, build_backup_started_embed,
+    build_state_change_embed,
+};
 
 use crate::instances::InstanceManager;
 
@@ -48,12 +52,23 @@ pub fn spawn(mgr: Arc<InstanceManager>) -> tokio::task::JoinHandle<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tokio::spawn(async move {
         let mut per: HashMap<String, PerInstance> = HashMap::new();
+        let mut started_jobs: HashSet<String> = HashSet::new();
         loop {
             tokio::select! {
                 ev = sub.rx.recv() => {
                     match ev {
                         Some(Event::StateChange(sc)) => {
                             handle_state_change(&mgr, &mut per, sc);
+                        }
+                        Some(Event::BackupProgress(bp)) => {
+                            if bp.status == BackupStatus::Preflight && started_jobs.insert(bp.job_id.clone()) {
+                                spawn_backup_started(mgr.clone(), bp.instance_id);
+                            } else if matches!(bp.status, BackupStatus::Completed | BackupStatus::Failed) {
+                                started_jobs.remove(&bp.job_id);
+                            }
+                        }
+                        Some(Event::BackupCompleted(bc)) => {
+                            spawn_backup_completed(mgr.clone(), bc);
                         }
                         Some(_) => {}
                         None => break,
@@ -216,6 +231,67 @@ fn spawn_periodic(mgr: Arc<InstanceManager>, id: String, cfg: minewrap_core::Dis
     });
 }
 
+fn spawn_backup_started(mgr: Arc<InstanceManager>, instance_id: String) {
+    tokio::spawn(async move {
+        let Some(cfg) = mgr.config_of(&instance_id) else {
+            return;
+        };
+        if !enabled_and_hooked(&cfg.discord) || !cfg.backup.notifications.on_start {
+            return;
+        }
+        let notifier = Notifier::new(
+            cfg.discord.clone(),
+            shared_http().clone(),
+            mgr.data_dir().join("discord"),
+            instance_id.clone(),
+        );
+        let embed = build_backup_started_embed(
+            cfg.display_name(),
+            cfg.backup.mode,
+            BackupTrigger::Manual,
+        );
+        let _ = notifier
+            .request(&format!("{}?wait=true", notifier.webhook()), "POST", &embed)
+            .await;
+    });
+}
+
+fn spawn_backup_completed(mgr: Arc<InstanceManager>, bc: BackupCompletedEvent) {
+    tokio::spawn(async move {
+        let Some(cfg) = mgr.config_of(&bc.instance_id) else {
+            return;
+        };
+        if !enabled_and_hooked(&cfg.discord) {
+            return;
+        }
+        let notifier = Notifier::new(
+            cfg.discord.clone(),
+            shared_http().clone(),
+            mgr.data_dir().join("discord"),
+            bc.instance_id.clone(),
+        );
+        if bc.success {
+            if !cfg.backup.notifications.on_success {
+                return;
+            }
+            if let Some(bid) = &bc.backup_id {
+                if let Ok(manifest) = mgr.backups().get_manifest(&bc.instance_id, bid) {
+                    let embed = build_backup_completed_embed(cfg.display_name(), &manifest.record);
+                    let _ = notifier
+                        .request(&format!("{}?wait=true", notifier.webhook()), "POST", &embed)
+                        .await;
+                }
+            }
+        } else if cfg.backup.notifications.on_failure {
+            let err = bc.error.as_deref().unwrap_or("unknown backup error");
+            let embed = build_backup_failed_embed(cfg.display_name(), err);
+            let _ = notifier
+                .request(&format!("{}?wait=true", notifier.webhook()), "POST", &embed)
+                .await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +311,7 @@ mod tests {
             restart: Default::default(),
             rcon: None,
             discord,
+            backup: Default::default(),
         }
     }
 

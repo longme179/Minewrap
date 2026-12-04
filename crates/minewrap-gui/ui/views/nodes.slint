@@ -1,0 +1,140 @@
+// Embedded Nodes management view (also reusable by NodesWindow).
+
+import { ScrollView } from "std-widgets.slint";
+import { NodeRow } from "../models.slint";
+import { Theme } from "../theme.slint";
+import { M3Button, ErrorText } from "../components/m3_buttons.slint";
+import { M3TextField } from "../components/m3_inputs.slint";
+import { TonalCard } from "../components/m3_cards.slint";
+import { StatusBadge } from "../components/m3_badges.slint";
+
+export component NodesView inherits VerticalLayout {
+    in property <[NodeRow]> nodes: [];
+    in-out property <string> new-name: "";
+    in-out property <string> new-url: "";
+    in-out property <string> new-token: "";
+    in-out property <string> nodes-error: "";
+
+    callback add-node(string, string, string);
+    callback remove-node(string);
+    callback retry-node(string);
+
+    spacing: Theme.space-12;
+
+    ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            spacing: Theme.space-6;
+            padding-right: Theme.space-8;
+            for node in root.nodes: TonalCard {
+                height: 50px;
+                HorizontalLayout {
+                    padding-left: Theme.space-12;
+                    padding-right: Theme.space-12;
+                    spacing: Theme.space-10;
+                    Text {
+                        text: node.name;
+                        color: Theme.on-surface;
+                        font-size: Theme.body-lg;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: node.url;
+                        color: Theme.on-surface-variant;
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.label-sm;
+                        width: 220px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    StatusBadge {
+                        y: (parent.height - self.height) / 2;
+                        label: node.state;
+                        code: node.code;
+                    }
+                    M3Button {
+                        y: (parent.height - self.height) / 2;
+                        label: "Retry";
+                        variant: "tonal";
+                        compact: true;
+                        enabled: node.code != 0;
+                        clicked => { root.retry-node(node.id); }
+                    }
+                    M3Button {
+                        y: (parent.height - self.height) / 2;
+                        label: "Remove";
+                        variant: "danger";
+                        compact: true;
+                        enabled: !node.is_local;
+                        clicked => { root.remove-node(node.id); }
+                    }
+                }
+            }
+        }
+    }
+
+    TonalCard {
+        VerticalLayout {
+            spacing: Theme.space-8;
+            padding: Theme.space-16;
+            Text { text: "Add remote node"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                Text { text: "Name"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 100px; vertical-alignment: center; }
+                M3TextField {
+                    text <=> root.new-name;
+                    placeholder-text: "Home server";
+                    horizontal-stretch: 1;
+                    edited => { root.nodes-error = ""; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                Text { text: "URL"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 100px; vertical-alignment: center; }
+                M3TextField {
+                    text <=> root.new-url;
+                    placeholder-text: "http://127.0.0.1:8391";
+                    font-family: "Noto Sans Mono";
+                    horizontal-stretch: 1;
+                    edited => { root.nodes-error = ""; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                Text { text: "Token"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 100px; vertical-alignment: center; }
+                M3TextField {
+                    text <=> root.new-token;
+                    placeholder-text: "Bearer token from the remote minewrapd";
+                    font-family: "Noto Sans Mono";
+                    horizontal-stretch: 1;
+                    edited => { root.nodes-error = ""; }
+                }
+            }
+
+            if root.nodes-error != "": ErrorText { content: root.nodes-error; }
+
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                M3Button {
+                    label: "Add node";
+                    variant: "filled";
+                    enabled: root.new-url != "";
+                    clicked => { root.add-node(root.new-name, root.new-url, root.new-token); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Text {
+                text: "The token is stored in nodes.json (mode 0600) and is never shown again.";
+                color: Theme.on-surface-variant;
+                font-size: Theme.label-sm;
+            }
+        }
+    }
+}

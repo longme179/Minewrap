@@ -1,0 +1,142 @@
+// TonalCard, InstanceRow, and modal ConfirmDialog.
+
+import { Theme } from "../theme.slint";
+import { M3Button } from "m3_buttons.slint";
+
+export component TonalCard inherits Rectangle {
+    background: Theme.surface-container;
+    border-radius: Theme.shape-md;
+    border-width: Theme.hairline;
+    border-color: Theme.outline-variant;
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+}
+
+export component InstanceRow inherits Rectangle {
+    in property <string> id: "";
+    in property <string> name: "";
+    in property <string> state: "";
+    in property <int> code: 3;
+    in property <bool> selected: false;
+    callback picked;
+
+    height: 46px;
+    border-radius: Theme.shape-md;
+    background: root.selected ? Theme.secondary-container : transparent;
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: Theme.on-surface;
+        opacity: ta.pressed ? 0.12 : (ta.has-hover ? 0.08 : 0.0);
+        animate opacity { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-10;
+        padding-right: Theme.space-10;
+        spacing: Theme.space-8;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: Theme.shape-full;
+            background: Theme.state-color(root.code);
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: Theme.space-2;
+            horizontal-stretch: 1;
+            Text {
+                text: root.name;
+                color: root.selected ? Theme.on-secondary-container : Theme.on-surface;
+                font-size: Theme.body-lg;
+                font-weight: root.selected ? 600 : 400;
+                overflow: elide;
+            }
+            Text {
+                text: root.id + " · " + root.state;
+                color: Theme.on-surface-variant;
+                font-size: Theme.label-sm;
+                overflow: elide;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <bool> danger: false;
+    callback yes;
+    callback no;
+
+    visible: root.open;
+    background: Theme.scrim;
+
+    // Trap pointer events behind the modal
+    TouchArea { clicked => {} }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.no();
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                root.yes();
+                return accept;
+            }
+            return accept;
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 420px;
+        height: 200px;
+        background: Theme.surface-container-high;
+        border-radius: Theme.shape-xl;
+        border-width: Theme.hairline;
+        border-color: Theme.outline-variant;
+
+        VerticalLayout {
+            padding: Theme.space-24;
+            spacing: Theme.space-12;
+            alignment: center;
+            Text {
+                text: root.title;
+                color: Theme.on-surface;
+                font-size: Theme.title-md;
+                font-weight: 600;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.message;
+                color: Theme.on-surface-variant;
+                font-size: Theme.body-md;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                alignment: center;
+                M3Button {
+                    label: "No";
+                    variant: "outlined";
+                    clicked => { root.no(); }
+                }
+                M3Button {
+                    label: "Yes";
+                    variant: root.danger ? "danger" : "filled";
+                    clicked => { root.yes(); }
+                }
+            }
+        }
+    }
+}

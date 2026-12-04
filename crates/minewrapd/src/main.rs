@@ -7,43 +7,108 @@ use std::sync::Arc;
 
 use minewrap_core::{Control, ProcessState};
 use minewrapd::{
-    InstanceManager, auth::TokenAuth, create_router, discord_service, poller_task, state_keeper,
+    BackupScheduler, InstanceManager, auth::TokenAuth, create_router, discord_service,
+    poller_task, state_keeper,
 };
+
+fn parse_args() -> anyhow::Result<Option<String>> {
+    let mut args = std::env::args().skip(1);
+    let mut config_path: Option<String> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: minewrapd [--config <path>] [--help]\n\n\
+                     Options:\n  \
+                       --config <path>  Path to minewrap.toml (default: $MINEWRAP_CONFIG or minewrap.toml)\n  \
+                       -h, --help       Show this help message"
+                );
+                return Ok(None);
+            }
+            "--config" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--config requires a path argument"))?;
+                config_path = Some(val);
+            }
+            other if other.starts_with("--config=") => {
+                let val = other.trim_start_matches("--config=");
+                if val.is_empty() {
+                    anyhow::bail!("--config= requires a non-empty path");
+                }
+                config_path = Some(val.to_string());
+            }
+            other => {
+                anyhow::bail!("unknown argument: {other} (try --help)");
+            }
+        }
+    }
+    let resolved = config_path
+        .or_else(|| std::env::var("MINEWRAP_CONFIG").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "minewrap.toml".into());
+    Ok(Some(resolved))
+}
+
+fn write_secret_0600(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("token.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config_path = std::env::var("MINEWRAP_CONFIG").unwrap_or_else(|_| "minewrap.toml".into());
+    let Some(config_path) = parse_args()? else {
+        return Ok(());
+    };
     let daemon = minewrap_core::DaemonConfig::load_from(&config_path).unwrap_or_else(|e| {
         eprintln!("minewrapd: failed to load {config_path}: {e}; using defaults");
         minewrap_core::DaemonConfig::default()
     });
 
-    // Token: explicit env wins, data/token file next (generated once,
-    // 0600), otherwise generate and persist (v1 config_store parity).
+    // Token: explicit env wins, then daemon.token in config, then data/token
+    // file (0600), otherwise generate and persist.
     let data_dir = std::path::PathBuf::from(&daemon.daemon.data_dir);
-    std::fs::create_dir_all(&data_dir).ok();
+    std::fs::create_dir_all(&data_dir)?;
     let token_path = data_dir.join("token");
-    let token = std::env::var("MINEWRAP_TOKEN")
+    let token = if let Some(t) = std::env::var("MINEWRAP_TOKEN")
         .ok()
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if let Ok(t) = std::fs::read_to_string(&token_path) {
-                t.trim().to_string()
-            } else {
-                let fresh = TokenAuth::generate();
-                std::fs::create_dir_all(&data_dir).ok();
-                let tmp = token_path.with_extension("token.tmp");
-                std::fs::write(&tmp, &fresh).ok();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                std::fs::rename(&tmp, &token_path).ok();
-                println!("minewrapd: generated token, printed once: {fresh}");
-                fresh
-            }
-        });
+    {
+        t
+    } else if let Some(t) = daemon
+        .daemon
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        t.to_string()
+    } else if token_path.exists() {
+        let t = std::fs::read_to_string(&token_path)?;
+        let trimmed = t.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("token file {} is empty", token_path.display());
+        }
+        trimmed
+    } else {
+        let fresh = TokenAuth::try_generate()?;
+        write_secret_0600(&token_path, &fresh)?;
+        println!("minewrapd: generated token, printed once: {fresh}");
+        fresh
+    };
 
     let bus = Arc::new(minewrap_core::EventBus::new());
     let mgr = Arc::new(InstanceManager::load(
@@ -58,6 +123,18 @@ async fn main() -> anyhow::Result<()> {
     let _keeper = state_keeper::spawn(mgr.clone());
     let _poller = poller_task::spawn(mgr.clone());
     let _discord = discord_service::spawn(mgr.clone());
+
+    // Backup crash recovery + scheduler.
+    let backups = mgr.backups();
+    let recovered = backups.recover_interrupted();
+    if !recovered.is_empty() {
+        println!(
+            "minewrapd: recovered interrupted backup state for: {}",
+            recovered.join(", ")
+        );
+    }
+    let _backup_recovery = backups.spawn_recovery_watcher();
+    let _backup_scheduler = BackupScheduler::spawn(backups);
 
     let addr = format!("{}:{}", daemon.daemon.host, daemon.daemon.port);
     println!("minewrapd: listening on {addr} (SSH forward to reach remotely)");

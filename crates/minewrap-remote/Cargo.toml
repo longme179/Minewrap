@@ -1,6 +1,6 @@
 [package]
 name = "minewrap-remote"
-version = "1.11.0"
+version = "1.12.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "reqwest client for remote minewrapd nodes"
@@ -14,3 +14,6 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "alloc", "serde"] }
 toml = "0.8"
+
+[lints]
+workspace = true

@@ -34,8 +34,14 @@ chmod +x Minewrap-x86_64.AppImage
 
 ### Build everything from source
 ```bash
-./build.sh              # daemon + GUI AppImage (installs missing system deps via sudo)
-./build.sh --daemon-only  # headless host: just minewrapd
+./build.sh                  # native release binaries: binaries/minewrapd + target/release/minewrap-gui
+./build.sh --daemon-only    # headless host: just binaries/minewrapd
+./packaging/build-linux.sh  # portable AppImage: dist/Minewrap-x86_64.AppImage
+```
+
+To install the headless daemon for the systemd user unit (`packaging/minewrapd.service`):
+```bash
+install -Dm755 binaries/minewrapd ~/.local/bin/minewrapd
 ```
 
 ### Run from source (development)
@@ -58,7 +64,7 @@ See [`docs/BUILD_APPIMAGE.md`](docs/BUILD_APPIMAGE.md) for full AppImage build p
 ## Repo layout
 
 ```
-build.sh               # build-from-source script (daemon-only or full AppImage)
+build.sh               # build-from-source script (native daemon-only or daemon + Slint GUI)
 Cargo.toml             # Rust workspace
 Cargo.lock             # locked Rust dependencies (reproducible builds)
 crates/minewrap-core   # core: config, process, logs, poller, discord, properties, mods

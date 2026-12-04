@@ -103,22 +103,7 @@ fi
 install -Dm644 "$ICON_PNG" "$APP_DIR/usr/share/icons/hicolor/512x512/apps/minewrap.png"
 
 # AppRun
-cat > "$APP_DIR/AppRun" <<'EOF'
-#!/bin/sh
-# AppImage entry point.
-#
-#   Minewrap-x86_64.AppImage                        -> GUI (Slint)
-#   Minewrap-x86_64.AppImage --daemon --config ...  -> bundled daemon
-#   Minewrap-x86_64.AppImage --daemon --help        -> daemon usage
-HERE="$(dirname "$(readlink -f "$0")")"
-
-if [ "${1:-}" = "--daemon" ]; then
-  shift
-  exec "$HERE/usr/bin/minewrapd" "$@"
-fi
-exec "$HERE/usr/bin/minewrap-gui" "$@"
-EOF
-chmod +x "$APP_DIR/AppRun"
+install -Dm755 packaging/appimage/AppRun "$APP_DIR/AppRun"
 
 # --- bundle with appimagetool ---
 mkdir -p dist
@@ -129,7 +114,7 @@ chmod +x "$DEST"
 echo "built: $DEST"
 
 cat > dist/BUILD_FROM_SOURCE.md <<MD
-# Build Minewrap v1.10.0 from source (Linux x86_64)
+# Build Minewrap v1.12.0 from source (Linux x86_64)
 
 The GUI is the pure-Rust Slint client (\`crates/minewrap-gui\`). The daemon
 (\`crates/minewrapd\`) runs headless. No web GUI toolkit is involved.

@@ -16,7 +16,7 @@ impl TokenAuth {
     }
 
     pub fn verify(&self, presented: &str) -> bool {
-        if presented.len() != self.token.len() {
+        if self.token.is_empty() || presented.len() != self.token.len() {
             return false;
         }
         // Constant-time compare (v1 `auth.py` parity via
@@ -29,22 +29,24 @@ impl TokenAuth {
         diff == 0
     }
 
-    /// Generate a fresh token (secrets crate equivalent: 32 random bytes,
-    /// hex-encoded). No external crate — `getrandom` isn't a dep yet, so
-    /// this uses `/dev/urandom` (Linux-only, matches the desktop target).
-    pub fn generate() -> String {
+    /// Generate a fresh token (32 random bytes, hex-encoded) from `/dev/urandom`.
+    pub fn try_generate() -> std::io::Result<String> {
+        use std::io::Read;
         let mut bytes = [0u8; 32];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let _ = f.read_exact(&mut bytes);
-        }
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(&mut bytes)?;
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);
         for b in bytes {
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0xF) as usize] as char);
         }
-        out
+        Ok(out)
+    }
+
+    /// Generate a fresh token, panicking if `/dev/urandom` is unavailable.
+    pub fn generate() -> String {
+        Self::try_generate().expect("CSPRNG (/dev/urandom) unavailable")
     }
 }
 
@@ -74,5 +76,14 @@ mod tests {
         assert_eq!(bearer_from_header("Bearer abc").as_deref(), Some("abc"));
         assert_eq!(bearer_from_header("Bearer  abc  ").as_deref(), Some("abc"));
         assert_eq!(bearer_from_header("abc"), None);
+    }
+
+    #[test]
+    fn empty_token_never_verifies_and_try_generate_is_64_hex() {
+        let auth = TokenAuth::new(String::new());
+        assert!(!auth.verify(""));
+        let tok = TokenAuth::try_generate().unwrap();
+        assert_eq!(tok.len(), 64);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

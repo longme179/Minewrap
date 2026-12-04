@@ -42,6 +42,7 @@ fn instance(id: &str, work_dir: &str, java: &str) -> InstanceConfig {
         restart: Default::default(),
         rcon: None,
         discord: Default::default(),
+        backup: Default::default(),
     }
 }
 

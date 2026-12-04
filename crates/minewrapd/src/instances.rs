@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use minewrap_core::{
     Control, DaemonConfig, Event, EventBus, InstanceConfig, InstanceState, LogBuffer, ProbeConfig,
@@ -35,6 +35,7 @@ pub struct InstanceManager {
     /// Structural-change notifications (instance added/removed) for
     /// the `/events` WebSocket.
     changes: tokio::sync::broadcast::Sender<()>,
+    backups_cell: OnceLock<Arc<crate::backup_service::BackupManager>>,
 }
 
 impl InstanceManager {
@@ -46,9 +47,17 @@ impl InstanceManager {
             daemon: Mutex::new(config),
             config_path,
             changes,
+            backups_cell: OnceLock::new(),
         };
         mgr.start_all();
         mgr
+    }
+
+    /// Return the shared `BackupManager` for this `InstanceManager`.
+    pub fn backups(self: &Arc<Self>) -> Arc<crate::backup_service::BackupManager> {
+        self.backups_cell
+            .get_or_init(|| Arc::new(crate::backup_service::BackupManager::new(Arc::clone(self))))
+            .clone()
     }
 
     fn start_all(&mut self) {
@@ -97,47 +106,44 @@ impl InstanceManager {
     /// Spawn the owner task for an instance on demand (D2-lite).
     /// Returns false when the id is unknown.
     pub fn ensure_runtime(&self, id: &str) -> bool {
-        let needs_spawn = {
-            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-            guard.get(id).map(|m| m.handle.is_none()).unwrap_or(false)
+        // Lock `daemon` before `instances` to match `patch_instance` lock ordering.
+        let (defaults, unresponsive_after_failures, data_dir) = {
+            let daemon = self.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                daemon.daemon.defaults.clone(),
+                daemon.daemon.unresponsive_after_failures,
+                PathBuf::from(&daemon.daemon.data_dir),
+            )
         };
-        if !needs_spawn {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = guard.get_mut(id) else {
+            return false;
+        };
+        if m.handle.is_some() {
             return true;
         }
-        let (config, defaults, unresponsive_after_failures, buffer) = {
-            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(m) = guard.get(id) else { return false };
-            let defaults = self
-                .daemon
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .daemon
-                .defaults
-                .clone();
-            let unresponsive = self
-                .daemon
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .daemon
-                .unresponsive_after_failures;
-            (m.config.clone(), defaults, unresponsive, m.buffer.clone())
-        };
-        let manager = ProcessManager::new(config, defaults, self.bus.clone(), buffer, None);
+        let log_path = data_dir.join("logs").join(format!("{id}.log"));
+        let log_file = std::sync::Mutex::new(minewrap_core::RotatingFile::new(
+            log_path,
+            defaults.log_max_bytes,
+            defaults.log_backups as u64,
+        ));
+        let manager = ProcessManager::new(
+            m.config.clone(),
+            defaults,
+            self.bus.clone(),
+            m.buffer.clone(),
+            Some(log_file),
+        );
         let handle = manager.spawn();
-        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get_mut(id) {
-            Some(m) => {
-                m.handle = Some(handle);
-                m.state = InstanceState::new(
-                    id.to_string(),
-                    m.config.display_name().to_string(),
-                    unresponsive_after_failures,
-                );
-                m.last_error = None;
-                true
-            }
-            None => false,
-        }
+        m.handle = Some(handle);
+        m.state = InstanceState::new(
+            id.to_string(),
+            m.config.display_name().to_string(),
+            unresponsive_after_failures,
+        );
+        m.last_error = None;
+        true
     }
 
     /// Start an instance (lazy-safe: spawns the owner task first).
@@ -228,6 +234,7 @@ impl InstanceManager {
             "autostart": cfg.autostart,
             "probe": serde_json::to_value(&cfg.probe).unwrap_or(serde_json::json!({})),
             "restart": serde_json::to_value(&cfg.restart).unwrap_or(serde_json::json!({})),
+            "rcon": serde_json::to_value(&cfg.rcon).unwrap_or(serde_json::Value::Null),
             "discord": serde_json::to_value(&cfg.discord).unwrap_or(serde_json::json!({})),
         });
         for (k, v) in patch.as_object().cloned().unwrap_or_default() {
@@ -427,20 +434,17 @@ impl InstanceManager {
     }
 
     pub fn send_control(&self, id: &str, control: Control) -> bool {
-        let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        let m = match guard.get(id) {
-            Some(m) => m,
-            None => return false,
+        let tx = {
+            let guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(m) = guard.get(id) else {
+                return false;
+            };
+            let Some(h) = m.handle.as_ref() else {
+                return false;
+            };
+            h.ctrl_tx.clone()
         };
-        let tx = match m.handle.as_ref() {
-            Some(h) => h.ctrl_tx.clone(),
-            None => return false,
-        };
-        drop(guard);
-        tokio::spawn(async move {
-            let _ = tx.send(control).await;
-        });
-        true
+        tx.try_send(control).is_ok()
     }
 
     pub fn subscribe(&self, topic: &str) -> minewrap_core::events::Subscription {
@@ -482,6 +486,7 @@ mod tests {
             restart: Default::default(),
             rcon: None,
             discord: Default::default(),
+            backup: Default::default(),
         }
     }
 

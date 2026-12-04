@@ -59,13 +59,13 @@ pub fn toggle_mod(instance_dir: &Path, name: &str) -> Result<bool, String> {
     let mods_dir = instance_dir.join("mods");
     let current = mods_dir.join(name);
     let canonical_dir = std::fs::canonicalize(&mods_dir).map_err(|e| e.to_string())?;
-    if !current.exists() {
-        if let Ok(canonical) = confine_path(instance_dir, &format!("mods/{name}")) {
-            if canonical == current || canonical.starts_with(&canonical_dir) {
-                return Err(format!("mod {name} not found"));
-            }
-        }
-        return Err(format!("mod {name} not found"));
+    let meta = std::fs::symlink_metadata(&current).map_err(|_| format!("mod {name} not found"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to toggle symlink: {name}"));
+    }
+    let canonical = confine_path(instance_dir, &format!("mods/{name}"))?;
+    if !canonical.starts_with(&canonical_dir) {
+        return Err(format!("mod {name} escapes mods directory"));
     }
     let to = if name.ends_with(".jar.disabled") {
         let base = name.trim_end_matches(".jar.disabled");
@@ -123,6 +123,21 @@ mod tests {
         std::fs::create_dir_all(dir.join("mods")).unwrap();
         assert!(toggle_mod(&dir, "nope.jar").is_err());
         assert!(toggle_mod(&dir, "../evil.jar").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toggle_rejects_symlink_escape() {
+        let dir = std::env::temp_dir().join("minewrap-mods-symlink-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        let outside = dir.join("outside.jar");
+        std::fs::write(&outside, b"jar").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("mods/escape.jar")).unwrap();
+        let err = toggle_mod(&dir, "escape.jar").unwrap_err();
+        assert!(err.contains("symlink"));
+        assert!(outside.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

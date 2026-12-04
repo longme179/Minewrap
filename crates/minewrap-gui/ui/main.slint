@@ -1,233 +1,35 @@
-// Minewrap P1 — Slint GUI main window (chunk 1 + chunk 2).
-// Chunk 1: daemon discovery/auto-spawn, 2 s instance-list polling,
-// console WebSocket with `since_seq` backfill, 1000-line ring with
-// per-level colours and Ctrl+C copy, Start/Stop + stdin command input.
-// Chunk 2: add-instance wizard dialog, per-instance Settings panel
-// (Instance / Probe / Restart, dirty tracking, discard confirmation),
-// Remove instance with confirmation.
+// Minewrap — Material 3 Expressive & Multi-Theme Slint UI
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { ComboBox, CheckBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 
-export struct LogLine {
-    seq: int,
-    ts: string,
-    tag: string,
-    level: int, // 0 INFO, 1 WARN, 2 ERROR, 3 DEBUG
-    msg: string,
-}
+export { Theme } from "theme.slint";
+export { LogLine, InstRow, NodeRow, ModRow, BackupRow, BackupModHashRow, ThemePresetRow, ThemeAccentRow } from "models.slint";
 
-export struct InstRow {
-    id: string,
-    name: string,
-    state: string, // combined_state label
-    code: int,     // 0 online, 1 starting, 2 stopping, 3 offline,
-                   // 4 crashed, 5 unresponsive, 6 unknown
-}
+import { Theme } from "theme.slint";
+import { LogLine, InstRow, NodeRow, ModRow, BackupRow, BackupModHashRow, ThemePresetRow, ThemeAccentRow } from "models.slint";
+import { M3Button, ConnectedGroup, ErrorText } from "components/m3_buttons.slint";
+import { M3TextField, M3Checkbox, M3Select } from "components/m3_inputs.slint";
+import { TonalCard, InstanceRow, ConfirmDialog } from "components/m3_cards.slint";
+import { NavRail } from "components/m3_nav.slint";
+import { StatusBadge, TelemetryChip } from "components/m3_badges.slint";
 
-export struct NodeRow {
-    id: string,
-    name: string,
-    url: string,
-    is_local: bool,
-    state: string, // connection label (online / connecting / offline / …)
-    code: int,     // dot color code, same scale as InstRow.code
-    instances: [InstRow],
-}
-
-export struct ModRow {
-    name: string,
-    size: string,
-    enabled: bool,
-}
-
-export global Theme {
-    // --- colors (values unchanged from the previous hard-coded literals) ---
-    out property <color> bg: #0f172a;
-    out property <color> fg: #f8fafc;
-    out property <color> card: #1b2336;
-    out property <color> card-hover: #1f2940;
-    out property <color> muted: #272f42;
-    out property <color> muted-fg: #94a3b8;
-    out property <color> border: #475569;
-    out property <color> accent: #22c55e;
-    out property <color> accent-text: #ffffff;
-    out property <color> err: #ef4444;
-    out property <color> warn: #f59e0b;
-    out property <color> debug: #38bdf8;
-    out property <color> online: #22c55e;
-    out property <color> offline: #64748b;
-    out property <color> crashed: #ef4444;
-    out property <color> selection: #334155;
-    out property <color> backdrop: #000000aa;
-
-    // --- spacing / sizing ---
-    out property <length> hairline: 1px;
-    out property <length> divider: 2px;
-    out property <length> vsep: 14px;
-    out property <length> radius-xs: 4px;
-    out property <length> radius-sm: 6px;
-    out property <length> radius-md: 8px;
-    out property <length> space-6: 6px;
-    out property <length> space-8: 8px;
-    out property <length> space-10: 10px;
-    out property <length> space-12: 12px;
-    out property <length> space-16: 16px;
-    out property <length> space-18: 18px;
-    out property <length> space-20: 20px;
-    out property <length> space-24: 24px;
-    out property <length> h-24: 24px;
-    out property <length> h-26: 26px;
-    out property <length> h-28: 28px;
-    out property <length> h-32: 32px;
-    out property <length> h-40: 40px;
-    out property <length> h-44: 44px;
-    out property <length> h-90: 90px;
-    out property <length> h-100: 100px;
-    // Below top bar + tab strip: top padding 16 + top bar 40 + spacing 8
-    // + tabs 28 + spacing 8 (mirrors console-col's 16px outer margins).
-    out property <length> overlay-y: 100px;
-    out property <length> line-h: 22px;
-    out property <length> w-62: 62px;
-    out property <length> w-72: 72px;
-    out property <length> w-88: 88px;
-    out property <length> w-120: 120px;
-    out property <length> w-210: 210px;
-    out property <length> w-220: 220px;
-    out property <length> w-240: 240px;
-    out property <length> w-420: 420px;
-    out property <length> h-200: 200px;
-    out property <length> win-w: 1280px;
-    out property <length> win-h: 800px;
-    out property <length> topbar-h: 40px;
-    out property <length> tabs-h: 28px;
-    out property <length> wiz-min-w: 720px;
-    out property <length> wiz-min-h: 660px;
-
-    // --- font sizes ---
-    out property <length> text-xs: 8pt;
-    out property <length> text-sm: 9pt;
-    out property <length> text-base: 10pt;
-    out property <length> text-lg: 11pt;
-    out property <length> text-xl: 12pt;
-    out property <length> text-wizard: 13pt;
-}
-
-component TokBtn inherits Rectangle {
-    in property <string> label: "";
-    in property <bool> active: false;
-    in property <bool> enabled: true;
-    in property <bool> danger: false;
-    callback clicked;
-    height: Theme.h-26;
-    width: max(Theme.w-72, lbl.preferred-width + Theme.space-20);
-    border-radius: Theme.space-6;
-    border-width: Theme.hairline;
-    border-color: !root.enabled ? Theme.muted
-        : (root.danger ? Theme.err : (root.active ? Theme.accent : Theme.border));
-    background: (!root.enabled || !ta.has-hover) ? Theme.card : Theme.muted;
-    ta := TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
-    }
-    lbl := Text {
-        text: root.label;
-        color: !root.enabled ? Theme.muted-fg : (root.active ? Theme.accent : (root.danger ? Theme.err : Theme.fg));
-        font-size: Theme.text-base;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-component InstanceRow inherits Rectangle {
-    in property <string> id: "";
-    in property <string> name: "";
-    in property <string> state: "";
-    in property <int> code: 3;
-    in property <bool> selected: false;
-    callback picked;
-    height: Theme.h-44;
-    border-radius: Theme.space-6;
-    background: root.selected ? Theme.muted : (ta.has-hover ? Theme.card-hover : transparent);
-    HorizontalLayout {
-        padding-left: Theme.space-8;
-        padding-right: Theme.space-8;
-        spacing: Theme.space-8;
-        Rectangle {
-            width: Theme.space-8;
-            height: Theme.space-8;
-            border-radius: Theme.radius-xs;
-            background: root.code == 0 ? Theme.online
-                : root.code == 1 || root.code == 2 ? Theme.warn
-                : root.code == 4 || root.code == 5 ? Theme.crashed
-                : Theme.offline;
-        }
-        VerticalLayout {
-            alignment: center;
-            spacing: Theme.hairline;
-            horizontal-stretch: 1;
-            Text {
-                text: root.name;
-                color: Theme.fg;
-                font-size: Theme.text-base;
-                overflow: elide;
-            }
-            Text {
-                text: root.id + " · " + root.state;
-                color: Theme.muted-fg;
-                font-size: Theme.text-xs;
-                overflow: elide;
-            }
-        }
-    }
-    ta := TouchArea { clicked => { root.picked(); } }
-}
-
-component ErrorText inherits Text {
-    in property <string> content: "";
-    text: root.content;
-    color: Theme.err;
-    font-size: Theme.text-sm;
-    overflow: elide;
-}
-
-component Btn2 inherits Rectangle {
-    in property <string> label: "";
-    in property <bool> primary: false;
-    in property <bool> enabled: true;
-    callback clicked;
-    height: Theme.h-32;
-    width: max(Theme.w-88, txt.preferred-width + Theme.space-24);
-    border-radius: Theme.space-6;
-    border-width: Theme.hairline;
-    border-color: !root.enabled ? Theme.border : (root.primary ? Theme.accent : Theme.border);
-    background: (!root.enabled || root.primary) ? Theme.card-hover : Theme.card;
-    ta := TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
-    }
-    txt := Text {
-        text: root.label;
-        color: !root.enabled ? Theme.muted-fg : (root.primary ? Theme.accent-text : Theme.fg);
-        font-size: Theme.text-base;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
+import { ConsoleView } from "views/console.slint";
+import { BackupsView, RestoreConfirmDialog } from "views/backups.slint";
+import { SettingsView } from "views/settings.slint";
+import { PropertiesView } from "views/properties.slint";
+import { ModsView } from "views/mods.slint";
+import { NotificationsView } from "views/notifications.slint";
+import { NodesView } from "views/nodes.slint";
+import { ThemeStudioView } from "views/theme_studio.slint";
 
 export component App inherits Window {
     width: Theme.win-w;
-    height: 800px;
+    height: Theme.win-h;
     title: "Minewrap";
-    background: Theme.bg;
+    background: Theme.surface-dim;
     default-font-family: "Noto Sans";
-    default-font-size: Theme.text-base;
+    default-font-size: Theme.body-lg;
 
     in-out property <[InstRow]> instances;
     in-out property <[NodeRow]> nodes: [];
@@ -237,9 +39,6 @@ export component App inherits Window {
     in-out property <string> instance-name: "";
     in-out property <string> instance-state: "—";
     in-out property <int> instance-code: 6;
-    // Stats strip (v1.9.3 Dashboard parity): players online/max + server
-    // version, from the polled InstanceSummary (the DTO carried them all
-    // along; the P1 header just never showed them).
     in-out property <string> instance-players: "";
     in-out property <string> instance-version: "";
     in-out property <bool> stick: true;
@@ -250,13 +49,14 @@ export component App inherits Window {
     in-out property <bool> ws-live: false;
     in-out property <string> status: "";
     in-out property <string> cmd-text: "";
-    // Console substring filter (v1.9.3 "Filter logs" parity).
     in-out property <string> console-filter: "";
 
     // --- navigation ---
-    in-out property <int> settings-tab: 0; // 0 console, 1 settings, 2 properties, 3 mods, 4 notifications
+    // 0 Console, 1 Settings, 2 Properties, 3 Mods, 4 Notifications, 5 Backups, 6 Nodes, 7 Theme Studio
+    in-out property <int> settings-tab: 0;
+    in-out property <bool> rail-expanded: false;
 
-    // --- Settings panel (bound two-way by the form widgets) ---
+    // --- Settings panel ---
     in-out property <string> settings-name: "";
     in-out property <string> settings-work-dir: "";
     in-out property <string> settings-java: "java";
@@ -279,9 +79,6 @@ export component App inherits Window {
     in-out property <[string]> settings-java-items: ["java"];
     in-out property <string> settings-java-custom: "";
     in-out property <string> settings-java-wrapper: "";
-    // Older daemons omit java_wrapper from GET …/config and silently drop
-    // it from PATCH; Rust flips this to false so the UI can warn instead
-    // of claiming the wrapper was saved. Defaults to true (no flicker).
     in-out property <bool> settings-wrapper-supported: true;
     in-out property <string> settings-error: "";
     in-out property <string> settings-status: "";
@@ -290,7 +87,7 @@ export component App inherits Window {
     in-out property <bool> settings-dirty: false;
     in-out property <bool> settings-loading: false;
 
-    // --- Properties panel (raw server.properties editor) ---
+    // --- Properties panel ---
     in-out property <string> properties-text: "";
     in-out property <string> properties-error: "";
     in-out property <string> properties-status: "";
@@ -307,7 +104,7 @@ export component App inherits Window {
     in-out property <bool> mods-empty: false;
     in-out property <bool> mods-loading: false;
 
-    // --- Notifications panel (Discord) ---
+    // --- Notifications panel ---
     in-out property <bool> notif-enabled: false;
     in-out property <string> notif-mode: "edit-in-place";
     in-out property <string> notif-interval: "600";
@@ -329,7 +126,60 @@ export component App inherits Window {
     in-out property <bool> notif-dirty: false;
     in-out property <string> notif-status: "";
 
-    // --- confirm dialog (remove / discard) ---
+    // --- Embedded Nodes panel ---
+    in-out property <string> nodes-new-name: "";
+    in-out property <string> nodes-new-url: "";
+    in-out property <string> nodes-new-token: "";
+    in-out property <string> nodes-view-error: "";
+
+    // --- Backups panel ---
+    in-out property <string> backup-trigger-mode: "world";
+    in-out property <string> backup-trigger-engine: "tar_zst";
+    in-out property <string> backup-trigger-tag: "";
+    in-out property <bool> backups-busy: false;
+    in-out property <bool> backups-loading: false;
+    in-out property <string> backups-summary: "";
+    in-out property <string> backups-status: "";
+    in-out property <string> backups-error: "";
+    in-out property <bool> backup-progress-active: false;
+    in-out property <string> backup-progress-phase: "";
+    in-out property <string> backup-progress-bytes: "";
+    in-out property <string> backup-progress-item: "";
+    in-out property <float> backup-progress-ratio: 0.0;
+    in-out property <string> backup-progress-error: "";
+    in-out property <[BackupRow]> backups: [];
+    in-out property <string> backups-selected-id: "";
+    in-out property <bool> backup-manifest-open: false;
+    in-out property <bool> backup-manifest-loading: false;
+    in-out property <string> backup-manifest-id: "";
+    in-out property <string> backup-manifest-worlds: "";
+    in-out property <string> backup-manifest-sha256: "";
+    in-out property <string> backup-manifest-remotes: "";
+    in-out property <int> backup-manifest-mod-count: 0;
+    in-out property <[BackupModHashRow]> backup-manifest-mods: [];
+    in-out property <bool> backup-restore-open: false;
+    in-out property <string> backup-restore-id: "";
+    in-out property <string> backup-restore-ts: "";
+    in-out property <string> backup-restore-sha256: "";
+    in-out property <bool> backup-restore-pre-snapshot: true;
+    in-out property <bool> backup-restore-restart-after: false;
+
+    // --- Theme Studio ---
+    in-out property <[ThemePresetRow]> theme-presets: [];
+    in-out property <[ThemeAccentRow]> theme-accents: [];
+    in-out property <string> theme-engine: "preset";
+    in-out property <string> theme-preset-id: "catppuccin-mocha";
+    in-out property <string> theme-accent-id: "mauve";
+    in-out property <bool> theme-preset-supports-accents: true;
+    in-out property <string> theme-seed-hex: "#22c55e";
+    in-out property <string> theme-scheme-variant: "expressive";
+    in-out property <string> theme-mode: "dark";
+    in-out property <string> theme-contrast: "standard";
+    in-out property <bool> theme-reduced-motion: false;
+    in-out property <string> theme-font-scale-label: "100%";
+    in-out property <string> theme-contrast-grade: "AAA 12.1:1";
+
+    // --- confirm dialog ---
     in-out property <bool> confirm-open: false;
     in-out property <string> confirm-title: "";
     in-out property <string> confirm-text: "";
@@ -340,16 +190,13 @@ export component App inherits Window {
     callback step(int);
     callback control(string);
     callback send-command(string);
-    // Console filter changed → Rust rebuilds the visible model (v1.9.3 parity).
     callback console-filter-changed(string);
-    // Command-history navigation (v1.9.3 parity): dir = -1 (↑) | +1 (↓);
-    // Rust returns nothing but sets `cmd-text` itself.
     callback cmd-history(int);
     callback copy-selection(int, int);
     callback add-instance();
     callback add-node();
     callback pick-node(string);
-    callback pick-inst(string);
+    callback pick-inst(string, string);
     callback remove-instance(string);
     callback settings-touched();
     callback settings-save();
@@ -367,31 +214,39 @@ export component App inherits Window {
     callback navigate-tab(int);
     callback confirm-yes();
     callback confirm-no();
+    callback nodes-add(string, string, string);
+    callback nodes-remove(string);
+    callback nodes-retry(string);
+    callback theme-select-engine(string);
+    callback theme-select-preset(string);
+    callback theme-select-accent(string);
+    callback theme-set-seed-hex(string);
+    callback theme-select-variant(string);
+    callback theme-select-mode(string);
+    callback theme-select-contrast(string);
+    callback theme-toggle-reduced-motion(bool);
+    callback theme-select-font-scale(string);
+    callback backup-trigger(string, string, string);
+    callback backup-prune();
+    callback backup-refresh();
+    callback backup-toggle-pin(string, bool);
+    callback backup-inspect-manifest(string);
+    callback backup-close-manifest();
+    callback backup-verify(string);
+    callback backup-download(string);
+    callback backup-request-restore(string);
+    callback backup-confirm-restore(string, bool, bool);
+    callback backup-cancel-restore();
+    callback backup-request-delete(string, bool);
 
-    pure function level-color(level: int) -> color {
-        return level == 1 ? Theme.warn : level == 2 ? Theme.err : level == 3 ? Theme.debug : Theme.fg;
-    }
-    pure function state-color(code: int) -> color {
-        return code == 0 ? Theme.online
-            : code == 1 || code == 2 ? Theme.warn
-            : code == 4 || code == 5 ? Theme.crashed
-            : Theme.offline;
-    }
     pure function can-start(code: int) -> bool {
         return code == 3 || code == 4 || code == 6;
     }
     pure function can-stop(code: int) -> bool {
         return code == 0 || code == 1 || code == 2 || code == 5;
     }
-    // Restart is meaningful for any live-process state (parity with the
-    // v1.9.3 Dashboard's Restart button; the daemon route existed all
-    // along — the P1 GUI just never exposed it).
     pure function can-restart(code: int) -> bool {
         return code == 0 || code == 1 || code == 2 || code == 5;
-    }
-    pure function row-at(y: length) -> int {
-        return root.lines.length == 0 ? -1
-            : clamp(floor((y - lv.content-y) / Theme.hairline / 22), 0, root.lines.length - 1);
     }
 
     fs := FocusScope {
@@ -402,39 +257,39 @@ export component App inherits Window {
                     return accept;
                 }
             }
-            if (event.text == Key.DownArrow) {
-                root.step(1);
-                return accept;
+            if (root.settings-tab == 0 && !root.confirm-open && fs.has-focus) {
+                if (event.text == Key.DownArrow) {
+                    root.step(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.step(-1);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    console-view.page-up();
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    console-view.page-down();
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    root.stick = true;
+                    return accept;
+                }
+                if (event.modifiers.control && event.text == "a") {
+                    root.sel-lo = 0;
+                    root.sel-hi = root.lines.length - 1;
+                    return accept;
+                }
             }
-            if (event.text == Key.UpArrow) {
-                root.step(-1);
-                return accept;
-            }
-            if (event.text == Key.PageUp) {
-                lv.content-y = clamp(lv.content-y + lv.visible-height, min(0px, lv.visible-height - lv.content-height), 0px);
-                root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
-                return accept;
-            }
-            if (event.text == Key.PageDown) {
-                lv.content-y = clamp(lv.content-y - lv.visible-height, min(0px, lv.visible-height - lv.content-height), 0px);
-                root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
-                return accept;
-            }
-            if (event.text == Key.End) {
-                root.stick = true;
-                return accept;
-            }
-            if (event.modifiers.control && event.text == "l") {
-                cmd-input.focus();
+            if (root.settings-tab == 0 && !root.confirm-open && event.modifiers.control && event.text == "l") {
+                console-view.focus-stdin();
                 return accept;
             }
             if (event.text == Key.Escape) {
                 fs.focus();
-                return accept;
-            }
-            if (event.modifiers.control && event.text == "a") {
-                root.sel-lo = 0;
-                root.sel-hi = root.lines.length - 1;
                 return accept;
             }
             reject
@@ -442,1256 +297,462 @@ export component App inherits Window {
 
         VerticalLayout {
             spacing: 0px;
-            // Window-level bottom margin: the status bar must not touch the
-            // window edge (its own container is outside console-col).
-            padding-bottom: Theme.space-16;
+
             HorizontalLayout {
                 spacing: 0px;
-                // ---- sidebar: nodes grouped, instances nested ----
+                vertical-stretch: 1;
+
+                // ---- 1. M3 Expressive Navigation Rail ----
+                NavRail {
+                    active-tab: root.settings-tab;
+                    expanded <=> root.rail-expanded;
+                    navigate(t) => { root.navigate-tab(t); }
+                }
+
+                // ---- 2. Instance Drawer / Sidebar ----
                 Rectangle {
-                    width: Theme.w-240;
-                    background: Theme.card;
+                    width: 244px;
+                    background: Theme.surface-container-low;
+                    border-width: 0px;
                     ScrollView {
                         width: parent.width;
                         height: parent.height;
                         VerticalLayout {
-                            // Window-level margin: keep every outer edge >= 16px.
-                            padding: Theme.space-16;
+                            padding: Theme.space-12;
                             spacing: Theme.space-6;
                             Text {
-                                text: "NODES";
-                                color: Theme.muted-fg;
-                                font-size: Theme.text-xs;
+                                text: "NODES & INSTANCES";
+                                color: Theme.on-surface-variant;
+                                font-size: Theme.label-sm;
+                                font-weight: 600;
                                 height: Theme.line-h;
                             }
-                            for node in root.nodes: Rectangle {
-                                VerticalLayout {
-                                    spacing: 0px;
-                                    // node heading: name + state dot
-                                    Rectangle {
-                                        height: Theme.h-44;
-                                        background: root.selected-node == node.id ? Theme.selection
-                                            : (ta.has-hover ? Theme.card-hover : transparent);
-                                        HorizontalLayout {
-                                            padding-left: Theme.space-8;
-                                            padding-right: Theme.space-12;
-                                            spacing: Theme.space-8;
-                                            Rectangle {
-                                                width: Theme.space-8;
-                                                height: Theme.space-8;
-                                                border-radius: Theme.radius-xs;
-                                                background: root.state-color(node.code);
-                                            }
-                                            Text {
-                                                text: node.name;
-                                                color: Theme.fg;
-                                                font-size: Theme.text-base;
-                                                overflow: elide;
-                                                horizontal-stretch: 1;
-                                            }
-                                            Text {
-                                                text: node.state;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-xs;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        ta := TouchArea {
-                                            width: parent.width;
-                                            height: parent.height;
-                                            clicked => { root.pick-node(node.id); }
-                                        }
-                                    }
-                                    // instances of this node
-                                    for inst in node.instances: InstanceRow {
-                                        id: inst.id;
-                                        name: inst.name;
-                                        state: inst.state;
-                                        code: inst.code;
-                                        selected: root.selected-id == inst.id;
-                                        picked => { root.pick-inst(inst.id); }
-                                    }
-                                }
-                            }
-                            Rectangle { vertical-stretch: 1; }
-                            TokBtn {
-                                label: "+ Add node";
-                                clicked => { root.add-node(); }
-                            }
-                            TokBtn {
-                                label: "+ Add instance";
-                                clicked => { root.add-instance(); }
-                            }
-                            Rectangle { height: Theme.hairline; background: Theme.border; }
-                            HorizontalLayout {
-                                spacing: Theme.space-6;
-                                height: Theme.line-h;
+                            for node in root.nodes: VerticalLayout {
+                                spacing: 2px;
                                 Rectangle {
-                                    width: Theme.space-8;
-                                    height: Theme.space-8;
-                                    border-radius: Theme.radius-xs;
-                                    background: root.daemon-ok ? Theme.online : Theme.crashed;
-                                }
-                                Text {
-                                    text: root.daemon-ok ? "daemon connected" : "daemon offline";
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-                // ---- main column ----
-                Rectangle {
-                console-col := VerticalLayout {
-                    x: 0;
-                    y: 0;
-                    width: parent.width;
-                    height: parent.height;
-                    spacing: Theme.space-8;
-                    // Window-level margins: Remove, status bar and console
-                    // must never sit closer than 16px to the window edge.
-                    padding-left: Theme.space-16;
-                    padding-right: Theme.space-16;
-                    padding-top: Theme.space-16;
-                    padding-bottom: Theme.space-16;
-                    // top bar: selected instance + controls
-                    HorizontalLayout {
-                        height: Theme.h-40;
-                        spacing: Theme.space-8;
-                        Rectangle { width: Theme.divider; }
-                        VerticalLayout {
-                            spacing: 0px;
-                            alignment: center;
-                            Text {
-                                text: root.instance-name == "" ? "No instance selected" : root.instance-name;
-                                color: Theme.fg;
-                                font-size: Theme.text-xl;
-                                overflow: elide;
-                            }
-                            // state + stats share one line so the 40px top bar
-                            // fits name + one secondary row without clipping.
-                            HorizontalLayout {
-                                visible: root.instance-name != "";
-                                spacing: Theme.space-6;
-                                Text {
-                                    text: root.instance-state;
-                                    color: root.state-color(root.instance-code);
-                                    font-size: Theme.text-xs;
-                                    vertical-alignment: center;
-                                }
-                                // stats strip: "· 12/20 players · 1.21.1" (blank
-                                // while unknown fields)
-                                Text {
-                                    text: (root.instance-players == "" && root.instance-version == ""
-                                        ? ""
-                                        : "· "
-                                          + (root.instance-players == "" ? "— players" : root.instance-players)
-                                          + " · "
-                                          + (root.instance-version == "" ? "—" : root.instance-version));
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-xs;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                        TokBtn {
-                            label: "Start";
-                            active: true;
-                            enabled: root.instance-name != "" && root.can-start(root.instance-code);
-                            clicked => { root.control("start"); }
-                        }
-                        TokBtn {
-                            label: "Stop";
-                            enabled: root.instance-name != "" && root.can-stop(root.instance-code);
-                            clicked => { root.control("stop"); }
-                        }
-                        TokBtn {
-                            label: "Restart";
-                            enabled: root.instance-name != "" && root.can-restart(root.instance-code);
-                            clicked => { root.control("restart"); }
-                        }
-                        TokBtn {
-                            label: "Remove";
-                            danger: true;
-                            enabled: root.instance-name != "";
-                            clicked => { root.remove-instance(root.selected-id); }
-                        }
-                    }
-                    // tabs: Console / Settings / Properties / Mods / Notifications
-                    HorizontalLayout {
-                        height: Theme.tabs-h;
-                        spacing: 0px;
-                        TokBtn {
-                            label: "Console";
-                            active: root.settings-tab == 0;
-                            clicked => { root.navigate-tab(0); }
-                        }
-                        TokBtn {
-                            label: "Settings";
-                            active: root.settings-tab == 1;
-                            clicked => { root.navigate-tab(1); }
-                        }
-                        TokBtn {
-                            label: "Properties";
-                            active: root.settings-tab == 2;
-                            clicked => { root.navigate-tab(2); }
-                        }
-                        TokBtn {
-                            label: "Mods";
-                            active: root.settings-tab == 3;
-                            clicked => { root.navigate-tab(3); }
-                        }
-                        TokBtn {
-                            label: "Notifications";
-                            active: root.settings-tab == 4;
-                            clicked => { root.navigate-tab(4); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    // ---- console panel: header/body/stdin as direct layout children (chunk-1 style) ----
-                    // console header
-                            HorizontalLayout {
-                                height: Theme.h-32;
-                                spacing: Theme.space-8;
-                                Rectangle { width: Theme.divider; }
-                                Text {
-                                    text: "Console";
-                                    color: Theme.fg;
-                                    font-size: Theme.text-lg;
-                                    vertical-alignment: center;
-                                }
-                                // Filter logs (v1.9.3 Console toolbar parity):
-                                // substring match, case-insensitive, live.
-                                LineEdit {
-                                    width: Theme.w-210;
-                                    height: Theme.h-28;
-                                    text <=> root.console-filter;
-                                    placeholder-text: "Filter logs…";
-                                    font-size: Theme.text-sm;
-                                    edited => { root.console-filter-changed(root.console-filter); }
-                                }
-                                Text {
-                                    text: root.ws-live ? "live" : "reconnecting…";
-                                    color: root.ws-live ? Theme.accent : Theme.warn;
-                                    font-size: Theme.text-sm;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
-                            }
-                            // console body
-                            Rectangle {
-                                vertical-stretch: 1;
-                                background: Theme.bg;
-                                border-radius: Theme.space-6;
-                                border-width: Theme.hairline;
-                                border-color: Theme.border;
-                                clip: true;
-
-                                lv := ListView {
-                                    x: 0;
-                                    y: 0;
-                                    // Leave the scrollbar gutter free and a
-                                    // hairline bottom inset so the last row is
-                                    // not clipped by the body border.
-                                    width: parent.width - Theme.vsep;
-                                    height: parent.height - Theme.divider;
-                                    for line[i] in root.lines: Rectangle {
-                                        height: Theme.line-h;
-                                        width: 100%;
-                                        background: (root.sel-hi >= 0 && i >= min(root.sel-lo, root.sel-hi) && i <= max(root.sel-lo, root.sel-hi)) ? Theme.selection : transparent;
-                                        HorizontalLayout {
-                                            padding-left: Theme.space-8;
-                                            padding-right: Theme.space-8;
-                                            spacing: Theme.space-8;
-                                            Text {
-                                                text: line.ts;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-72;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                text: "[" + line.tag + "]";
-                                                color: root.level-color(line.level);
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-62;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                text: line.msg;
-                                                color: root.level-color(line.level);
-                                                font-size: Theme.text-base;
-                                                overflow: elide;
-                                                vertical-alignment: center;
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
+                                    height: 38px;
+                                    border-radius: Theme.shape-sm;
+                                    background: root.selected-node == node.id ? Theme.surface-container-high
+                                        : (node-ta.has-hover ? Theme.surface-container : transparent);
+                                    node-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.pick-node(node.id); }
                                     }
-                                    scrolled => {
-                                        root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
-                                    }
-                                }
-
-                                // selection overlay (leaves Theme.vsep for the scrollbar); captures wheel too
-                                TouchArea {
-                                    x: 0;
-                                    y: 0;
-                                    width: parent.width - Theme.vsep;
-                                    height: parent.height;
-                                    scroll-event(e) => {
-                                        lv.content-y = clamp(lv.content-y + e.delta-y, min(0px, lv.visible-height - lv.content-height), 0px);
-                                        root.stick = lv.content-y <= lv.visible-height - lv.content-height + Theme.divider;
-                                        accept
-                                    }
-                                    pointer-event(e) => {
-                                        if (e.kind == PointerEventKind.down) {
-                                            fs.focus();
-                                            root.sel-lo = root.row-at(self.mouse-y);
-                                            root.sel-hi = root.sel-lo;
-                                        }
-                                    }
-                                    moved => {
-                                        if (self.pressed) {
-                                            root.sel-hi = root.row-at(self.mouse-y);
-                                        }
-                                    }
-                                }
-                                TokBtn {
-                                    x: parent.width - self.width - Theme.line-h;
-                                    y: parent.height - self.height - Theme.space-10;
-                                    label: "Jump to latest";
-                                    active: true;
-                                    visible: !root.stick;
-                                    clicked => { root.stick = true; }
-                                }
-                            }
-                            // command input
-                            Rectangle {
-                                height: Theme.h-40;
-                                background: Theme.card;
-                                border-radius: Theme.space-6;
-                                HorizontalLayout {
-                                    padding: Theme.space-6;
-                                    spacing: Theme.space-8;
-                                    cmd-input := LineEdit {
-                                        text <=> root.cmd-text;
-                                        placeholder-text: "server command (stdin) — ↑/↓ history";
-                                        font-family: "Noto Sans";
-                                        font-size: Theme.text-base;
-                                        // Command history (v1.9.3 parity): ↑ walks
-                                        // backwards through sent commands, ↓ forwards.
-                                        // `reject` passes every other key to the
-                                        // LineEdit's own cursor handling.
-                                        key-pressed(event) => {
-                                            if (event.text == Key.UpArrow) {
-                                                root.cmd-history(-1);
-                                                return accept;
-                                            }
-                                            if (event.text == Key.DownArrow) {
-                                                root.cmd-history(1);
-                                                return accept;
-                                            }
-                                            reject
-                                        }
-                                        accepted => {
-                                            root.send-command(root.cmd-text);
-                                            root.cmd-text = "";
-                                        }
-                                    }
-                                    TokBtn {
-                                        label: "Send";
-                                        width: Theme.w-72;
-                                        enabled: root.cmd-text != "" && root.instance-name != "";
-                                        clicked => {
-                                            root.send-command(root.cmd-text);
-                                            root.cmd-text = "";
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    // ---- settings overlay ----
-                    // Starts BELOW the top bar + tab row so those stay
-                    // visible and clickable while Settings is open
-                    // (Theme.overlay-y = 16 padding + 40 top bar + 8 spacing + 28 tabs
-                    // + 8 spacing, mirroring console-col's layout).
-                    Rectangle {
-                        visible: root.settings-tab == 1;
-                        x: 0;
-                        y: Theme.overlay-y;
-                        width: parent.width;
-                        height: parent.height - Theme.overlay-y;
-                        background: Theme.bg;
-                        ScrollView {
-                            x: 0;
-                            y: 0;
-                            width: parent.width;
-                            height: parent.height;
-                            VerticalLayout {
-                                spacing: Theme.space-12;
-                                // Window-level overlay margin (always >= 16px).
-                                padding: Theme.space-16;
-
-                                HorizontalLayout {
-                                    spacing: Theme.space-8;
-                                    Text {
-                                        text: "Settings";
-                                        color: Theme.fg;
-                                        font-size: Theme.text-xl;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.settings-dirty ? "Unsaved changes" : "Saved";
-                                        color: root.settings-dirty ? Theme.warn : Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                    Text { visible: root.settings-loading; text: "Loading…"; color: Theme.muted-fg; font-size: Theme.text-sm; vertical-alignment: center; }
-                                }
-
-                                // ---- Instance group ----
-                                Rectangle {
-                                    background: Theme.card;
-                                    border-radius: Theme.space-6;
-                                    border-width: Theme.hairline;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        spacing: Theme.space-8;
-                                        padding: Theme.space-10;
-                                        Text { text: "Instance"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-
-                                        Text { text: "Display name"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-name;
-                                            font-size: Theme.text-base;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-
-                                        Text { text: "Work dir"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            LineEdit {
-                                                text <=> root.settings-work-dir;
-                                                placeholder-text: "/srv/minecraft/survival";
-                                                font-family: "Noto Sans Mono";
-                                                font-size: Theme.text-base;
-                                                horizontal-stretch: 1;
-                                                edited => { root.settings-touched(); }
-                                                accepted => { root.settings-save(); }
-                                            }
-                                            Btn2 {
-                                                label: "Validate";
-                                                enabled: root.settings-work-dir != "";
-                                                clicked => { root.settings-scan-workdir(); }
-                                            }
-                                        }
-                                        Text { visible: root.settings-scan-note != ""; text: root.settings-scan-note; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        ErrorText { visible: root.settings-scan-error != ""; content: root.settings-scan-error; }
-
-                                        Text { text: "Java runtime"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        ComboBox {
-                                            model: root.settings-java-items;
-                                            current-value <=> root.settings-java;
-                                            selected => { root.settings-touched(); }
-                                            horizontal-stretch: 1;
-                                        }
-                                        HorizontalLayout { visible: root.settings-java == "Custom path…";
-                                            Text { text: "Custom java path"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            LineEdit {
-                                                text <=> root.settings-java-custom;
-                                                placeholder-text: "/path/to/bin/java";
-                                                font-family: "Noto Sans Mono";
-                                                font-size: Theme.text-base;
-                                                horizontal-stretch: 1;
-                                                // Keep the "Custom path…" sentinel selected while
-                                                // typing: resolve_java_path() turns it into this
-                                                // field only on Save. Assigning here hid the row
-                                                // on the first keystroke.
-                                                edited => { root.settings-touched(); }
-                                                accepted => { root.settings-save(); }
-                                            }
-                                        }
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text { text: "Java wrapper"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            LineEdit {
-                                                text <=> root.settings-java-wrapper;
-                                                placeholder-text: "env LD_PRELOAD=/usr/lib64/libmimalloc.so.2 MALLOC_ARENA_MAX=2";
-                                                font-family: "Noto Sans Mono";
-                                                font-size: Theme.text-base;
-                                                horizontal-stretch: 1;
-                                                edited => { root.settings-touched(); }
-                                                accepted => { root.settings-save(); }
-                                            }
-                                        }
-                                        Text {
-                                            text: "Wrapper elements are separated by spaces; values containing spaces are not supported.";
-                                            color: Theme.muted-fg;
-                                            font-size: Theme.text-sm;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            visible: !root.settings-wrapper-supported
-                                                && root.settings-java-wrapper != "";
-                                            text: "This daemon build does not support the Java wrapper — restart minewrapd with the new build, then reopen Settings.";
-                                            color: Theme.warn;
-                                            font-size: Theme.text-sm;
-                                            wrap: word-wrap;
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text { text: "Min RAM (MiB)"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            LineEdit {
-                                                text <=> root.settings-min-ram;
-                                                placeholder-text: "256";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.settings-touched(); }
-                                                accepted => { root.settings-save(); }
-                                            }
-                                        }
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text { text: "Max RAM (MiB)"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            LineEdit {
-                                                text <=> root.settings-max-ram;
-                                                placeholder-text: "512";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.settings-touched(); }
-                                                accepted => { root.settings-save(); }
-                                            }
-                                        }
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text { text: "Preset"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            ComboBox {
-                                                model: ["none", "aikar", "custom"];
-                                                current-value <=> root.settings-preset;
-                                                selected => { root.settings-touched(); }
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                        Text { visible: root.settings-preset == "custom"; text: "Extra JVM args (one per line)"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-220; }
-                                        TextEdit { visible: root.settings-preset == "custom";
-                                            text <=> root.settings-jvm-extra;
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.text-base;
-                                            height: Theme.h-90;
-                                            edited => { root.settings-touched(); }
-                                        }
-                                        Text {
-                                            text: "Final: -Xms" + root.settings-min-ram + " -Xmx"
-                                                + root.settings-max-ram
-                                                + (root.settings-preset == "aikar" ? " (Aikar's flags)" : "");
-                                            color: Theme.muted-fg;
-                                            font-size: Theme.text-sm;
-                                        }
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text { text: "Launch mode"; color: Theme.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                                            ComboBox {
-                                                model: ["jar", "args-file", "custom"];
-                                                current-value <=> root.settings-launch-mode;
-                                                selected => { root.settings-touched(); }
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-                                        Text { text: "Launch args"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-launch-args;
-                                            placeholder-text: "-jar server.jar nogui";
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.text-base;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        CheckBox {
-                                            checked <=> root.settings-autostart;
-                                            text: "Auto-start";
-                                            toggled => { root.settings-touched(); }
-                                        }
-                                    }
-                                }
-
-                                // ---- Probe group ----
-                                Rectangle {
-                                    background: Theme.card;
-                                    border-radius: Theme.space-6;
-                                    border-width: Theme.hairline;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        spacing: Theme.space-8;
-                                        padding: Theme.space-10;
-                                        Text { text: "Probe"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        Text { text: "Host"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-probe-host;
-                                            placeholder-text: "127.0.0.1";
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.text-base;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        Text { text: "Port"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-probe-port;
-                                            placeholder-text: "25565";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        Text { text: "Timeout (s)"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-probe-timeout;
-                                            placeholder-text: "3";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        CheckBox {
-                                            checked <=> root.settings-probe-query;
-                                            text: "Query enabled";
-                                            toggled => { root.settings-touched(); }
-                                        }
-                                    }
-                                }
-
-                                // ---- Restart group ----
-                                Rectangle {
-                                    background: Theme.card;
-                                    border-radius: Theme.space-6;
-                                    border-width: Theme.hairline;
-                                    border-color: Theme.border;
-                                    VerticalLayout {
-                                        spacing: Theme.space-8;
-                                        padding: Theme.space-10;
-                                        Text { text: "Restart"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        Text { text: "Policy"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        ComboBox {
-                                            model: ["never", "on-crash"];
-                                            current-value <=> root.settings-restart-policy;
-                                            selected => { root.settings-touched(); }
-                                            horizontal-stretch: 1;
-                                        }
-                                        Text { text: "Max retries"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-restart-max-retries;
-                                            placeholder-text: "5";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        Text { text: "Backoff base (s)"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-restart-backoff-base;
-                                            placeholder-text: "5";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        Text { text: "Backoff max (s)"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-restart-backoff-max;
-                                            placeholder-text: "300";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                        Text { text: "Reset after online (s)"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                        LineEdit {
-                                            text <=> root.settings-restart-reset-after;
-                                            placeholder-text: "600";
-                                            font-size: Theme.text-base;
-                                            width: Theme.w-120;
-                                            edited => { root.settings-touched(); }
-                                            accepted => { root.settings-save(); }
-                                        }
-                                    }
-                                }
-
-                                ErrorText { visible: root.settings-error != ""; content: root.settings-error; }
-                                HorizontalLayout { spacing: Theme.space-8;
-                                    Btn2 {
-                                        label: "Save";
-                                        primary: true;
-                                        enabled: root.settings-dirty && !root.settings-loading;
-                                        clicked => { root.settings-save(); }
-                                    }
-                                    Btn2 {
-                                        label: "Revert";
-                                        enabled: root.settings-dirty && !root.settings-loading;
-                                        clicked => { root.settings-revert(); }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.settings-status;
-                                        color: Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // ---- properties overlay ----
-                    // (sibling of the settings overlay under the main-column
-                    // Rectangle — NOT nested inside it, otherwise the whole
-                    // subtree hides when settings-tab != 1)
-                    Rectangle {
-                        visible: root.settings-tab == 2;
-                        x: 0;
-                        y: Theme.overlay-y;
-                        width: parent.width;
-                        height: parent.height - Theme.overlay-y;
-                        background: Theme.bg;
-                        ScrollView {
-                            x: 0;
-                            y: 0;
-                            width: parent.width;
-                            height: parent.height;
-                            VerticalLayout {
-                                spacing: Theme.space-12;
-                                // Window-level overlay margin (always >= 16px).
-                                padding: Theme.space-16;
-
-                                HorizontalLayout {
-                                    spacing: Theme.space-8;
-                                    Text {
-                                        text: "server.properties";
-                                        color: Theme.fg;
-                                        font-size: Theme.text-xl;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.properties-dirty ? "Unsaved changes" : "Saved.";
-                                        color: root.properties-dirty ? Theme.warn : Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        visible: root.properties-loading;
-                                        text: "Loading…";
-                                        color: Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                ErrorText {
-                                    visible: root.properties-error != "";
-                                    content: root.properties-error;
-                                }
-
-                                Text {
-                                    text: "Raw properties (comments and order preserved)";
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                }
-
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    background: Theme.card;
-                                    border-radius: Theme.radius-sm;
-                                    border-width: Theme.hairline;
-                                    border-color: Theme.border;
-                                    clip: true;
-                                    TextEdit {
-                                        x: 0;
-                                        y: 0;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        text <=> root.properties-text;
-                                        font-family: "Noto Sans Mono";
-                                        font-size: Theme.text-base;
-                                        edited => { root.properties-touched(); }
-                                    }
-                                }
-
-                                HorizontalLayout { spacing: Theme.space-8;
-                                    Btn2 {
-                                        label: "Revert";
-                                        enabled: root.properties-dirty && !root.properties-loading;
-                                        clicked => { root.properties-revert(); }
-                                    }
-                                    Btn2 {
-                                        label: "Save";
-                                        primary: true;
-                                        enabled: root.properties-dirty && !root.properties-loading;
-                                        clicked => { root.properties-save(); }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.properties-status;
-                                        color: Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- mods overlay ----
-                    Rectangle {
-                        visible: root.settings-tab == 3;
-                        x: 0;
-                        y: Theme.overlay-y;
-                        width: parent.width;
-                        height: parent.height - Theme.overlay-y;
-                        background: Theme.bg;
-                        ScrollView {
-                            x: 0;
-                            y: 0;
-                            width: parent.width;
-                            height: parent.height;
-                            VerticalLayout {
-                                spacing: Theme.space-12;
-                                // Window-level overlay margin (always >= 16px).
-                                padding: Theme.space-16;
-
-                                HorizontalLayout {
-                                    spacing: Theme.space-8;
-                                    Text {
-                                        text: "Mods";
-                                        color: Theme.fg;
-                                        font-size: Theme.text-xl;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    LineEdit {
-                                        text <=> root.mods-filter;
-                                        placeholder-text: "Search mods…";
-                                        font-size: Theme.text-base;
-                                        width: Theme.w-240;
-                                        edited => { root.mods-touched(); }
-                                    }
-                                    Text {
-                                        visible: root.mods-loading;
-                                        text: "Loading…";
-                                        color: Theme.muted-fg;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                Text {
-                                    text: root.mods-count;
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                }
-
-                                Text {
-                                    visible: root.mods-empty && root.mods-filter != "";
-                                    text: "No results — try clearing the filter.";
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                }
-                                Text {
-                                    visible: root.mods-empty && root.mods-filter == "";
-                                    text: "No mods found.\nDrop .jar files into <work_dir>/mods/.";
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                }
-                                for m in root.mods-filtered: Rectangle {
-                                    visible: !root.mods-empty;
-                                    height: Theme.h-44;
-                                    // NOTE: no full-row TouchArea here — it would sit
-                                    // above the HorizontalLayout (z-order) and swallow
-                                    // the per-row Disable/Enable TokBtn clicks.
-                                    background: transparent;
                                     HorizontalLayout {
                                         padding-left: Theme.space-8;
                                         padding-right: Theme.space-8;
                                         spacing: Theme.space-8;
-                                        Text {
-                                            text: m.name;
-                                            color: Theme.fg;
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.text-base;
-                                            vertical-alignment: center;
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            y: 15px;
+                                            border-radius: Theme.shape-full;
+                                            background: Theme.state-color(node.code);
                                         }
                                         Text {
-                                            text: m.size;
-                                            color: Theme.muted-fg;
-                                            font-size: Theme.text-sm;
-                                            width: Theme.w-72;
+                                            text: node.name;
+                                            color: Theme.on-surface;
+                                            font-size: Theme.body-lg;
+                                            font-weight: 600;
+                                            overflow: elide;
                                             vertical-alignment: center;
+                                            horizontal-stretch: 1;
                                         }
                                         Text {
-                                            text: m.enabled ? "enabled" : "disabled";
-                                            color: m.enabled ? Theme.accent : Theme.muted-fg;
-                                            font-size: Theme.text-sm;
+                                            text: node.state;
+                                            color: Theme.on-surface-variant;
+                                            font-size: Theme.label-sm;
                                             vertical-alignment: center;
-                                        }
-                                        TokBtn {
-                                            label: root.mods-busy == m.name ? "Working…" : (m.enabled ? "Disable" : "Enable");
-                                            enabled: root.mods-busy != m.name;
-                                            clicked => { root.mods-toggle(m.name, !m.enabled); }
                                         }
                                     }
+                                }
+                                for inst in node.instances: InstanceRow {
+                                    id: inst.id;
+                                    name: inst.name;
+                                    state: inst.state;
+                                    code: inst.code;
+                                    selected: root.selected-node == node.id && root.selected-id == inst.id;
+                                    picked => { root.pick-inst(node.id, inst.id); }
                                 }
                             }
-                        }
-                    }
 
-                    // ---- notifications overlay ----
-                    Rectangle {
-                        visible: root.settings-tab == 4;
-                        x: 0;
-                        y: Theme.overlay-y;
-                        width: parent.width;
-                        height: parent.height - Theme.overlay-y;
-                        background: Theme.bg;
-                        ScrollView {
-                            x: 0;
-                            y: 0;
-                            width: parent.width;
-                            height: parent.height;
-                            VerticalLayout {
-                                spacing: Theme.space-12;
-                                // Window-level overlay margin (always >= 16px).
-                                padding: Theme.space-16;
+                            Rectangle { vertical-stretch: 1; }
 
-                                HorizontalLayout {
-                                    spacing: Theme.space-8;
-                                    Text {
-                                        text: "Discord";
-                                        color: Theme.fg;
-                                        font-size: Theme.text-xl;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        visible: root.notif-load-error != "";
-                                        text: root.notif-load-error;
-                                        color: Theme.err;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
+                            HorizontalLayout {
+                                spacing: Theme.space-6;
+                                M3Button {
+                                    label: "+ Node";
+                                    variant: "outlined";
+                                    compact: true;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.add-node(); }
                                 }
-
-                                Text {
-                                    visible: !root.notif-loaded && root.notif-load-error == "";
-                                    text: "Loading…";
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                }
-
-                                VerticalLayout { visible: root.notif-loaded; spacing: Theme.space-12;
-                                        Text { text: "Notifier"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-
-                                        CheckBox {
-                                            checked <=> root.notif-enabled;
-                                            text: "Enabled";
-                                            toggled => { root.notif-touched(); }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "Mode";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            ComboBox {
-                                                model: ["edit-in-place", "new-message"];
-                                                current-value <=> root.notif-mode;
-                                                selected => { root.notif-touched(); }
-                                                horizontal-stretch: 1;
-                                            }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "Interval (seconds)";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                text <=> root.notif-interval;
-                                                placeholder-text: "600";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.notif-touched(); }
-                                            }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "First push delay (s)";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                text <=> root.notif-first-push;
-                                                placeholder-text: "10";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.notif-touched(); }
-                                            }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "Log lines per message";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                text <=> root.notif-log-lines;
-                                                placeholder-text: "15";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.notif-touched(); }
-                                            }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "Max log chars";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                text <=> root.notif-max-log-chars;
-                                                placeholder-text: "1500";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.notif-touched(); }
-                                            }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            CheckBox {
-                                                checked <=> root.notif-state-change-posts;
-                                                text: "State-change posts";
-                                                toggled => { root.notif-touched(); }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                        }
-
-                                        HorizontalLayout { spacing: Theme.space-8;
-                                            Text {
-                                                text: "State-change debounce (s)";
-                                                width: Theme.w-120;
-                                                color: Theme.muted-fg;
-                                                font-size: Theme.text-sm;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                text <=> root.notif-state-change-debounce;
-                                                placeholder-text: "30";
-                                                font-size: Theme.text-base;
-                                                width: Theme.w-120;
-                                                edited => { root.notif-touched(); }
-                                            }
-                                        }
-
-                                        Text {
-                                            text: "Redact regexes (one per line)";
-                                            color: Theme.muted-fg;
-                                            font-size: Theme.text-sm;
-                                        }
-                                        TextEdit {
-                                            text <=> root.notif-redact;
-                                            font-family: "Noto Sans Mono";
-                                            font-size: Theme.text-base;
-                                            height: Theme.h-90;
-                                            edited => { root.notif-touched(); }
-                                        }
-
-                                        Rectangle {
-                                            background: Theme.card;
-                                            border-radius: Theme.radius-sm;
-                                            border-width: Theme.hairline;
-                                            border-color: Theme.border;
-                                            VerticalLayout {
-                                                spacing: Theme.space-8;
-                                                padding: Theme.space-10;
-                                                Text { text: "Webhook"; color: Theme.muted-fg; font-size: Theme.text-sm; }
-                                                Text {
-                                                    text: root.notif-webhook-set ? "A webhook URL is stored." : "No webhook stored.";
-                                                    color: Theme.muted-fg;
-                                                    font-size: Theme.text-sm;
-                                                }
-                                                LineEdit {
-                                                    text <=> root.notif-webhook;
-                                                    placeholder-text: "https://discord.com/api/webhooks/…";
-                                                    font-family: "Noto Sans Mono";
-                                                    font-size: Theme.text-base;
-                                                    edited => { root.notif-touched(); }
-                                                }
-                                                Text {
-                                                    text: "The URL is never shown again, never logged, and never sent to the webview.";
-                                                    color: Theme.muted-fg;
-                                                    font-size: Theme.text-sm;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalLayout { spacing: Theme.space-8;
-                                    Btn2 {
-                                        label: "Save";
-                                        primary: true;
-                                        enabled: root.notif-dirty && !root.notif-saving && root.notif-loaded;
-                                        clicked => { root.notif-save(); }
-                                    }
-                                    Btn2 {
-                                        label: "Revert";
-                                        enabled: root.notif-dirty && !root.notif-saving && root.notif-loaded;
-                                        clicked => { root.notif-revert(); }
-                                    }
-                                    TokBtn {
-                                        label: root.notif-sending ? "Sending…" : "Send test";
-                                        enabled: !root.notif-sending && root.notif-loaded;
-                                        clicked => { root.notif-test(); }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.notif-result;
-                                        color: root.notif-result-ok ? Theme.accent : Theme.err;
-                                        font-size: Theme.text-sm;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                ErrorText {
-                                    visible: root.notif-error != "";
-                                    content: root.notif-error;
-                                }
-
-                                Text {
-                                    text: root.notif-status;
-                                    color: Theme.muted-fg;
-                                    font-size: Theme.text-sm;
-                                    vertical-alignment: center;
+                                M3Button {
+                                    label: "+ Instance";
+                                    variant: "tonal";
+                                    compact: true;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.add-instance(); }
                                 }
                             }
                         }
                     }
                 }
-            // ---- status bar ----
-            Rectangle {
-                height: Theme.h-26;
-                background: Theme.card;
-                    HorizontalLayout {
-                        // Right edge clears the window by this 16px padding;
-                        // bottom edge clears it via the root layout's 16px
-                        // bottom padding (this bar is outside console-col).
-                        padding-left: Theme.space-16;
-                        padding-right: Theme.space-16;
+
+                // ---- 3. Main Workspace ----
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        padding: Theme.space-16;
                         spacing: Theme.space-12;
+
+                        // Unified Top App Bar
+                        TonalCard {
+                            height: 60px;
+                            HorizontalLayout {
+                                padding-left: Theme.space-16;
+                                padding-right: Theme.space-12;
+                                spacing: Theme.space-10;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.instance-name == "" ? "No instance selected" : root.instance-name;
+                                        color: Theme.on-surface;
+                                        font-size: Theme.title-lg;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    if root.instance-name != "": HorizontalLayout {
+                                        spacing: Theme.space-6;
+                                        StatusBadge {
+                                            label: root.instance-state;
+                                            code: root.instance-code;
+                                        }
+                                        if root.instance-players != "": TelemetryChip {
+                                            label: root.instance-players + " players";
+                                            accent-color: Theme.secondary;
+                                        }
+                                        if root.instance-version != "": TelemetryChip {
+                                            label: root.instance-version;
+                                            accent-color: Theme.tertiary;
+                                        }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+
+                                ConnectedGroup {
+                                    y: (parent.height - self.height) / 2;
+                                    can-start: root.instance-name != "" && root.can-start(root.instance-code);
+                                    can-stop: root.instance-name != "" && root.can-stop(root.instance-code);
+                                    can-restart: root.instance-name != "" && root.can-restart(root.instance-code);
+                                    start-clicked => { root.control("start"); }
+                                    stop-clicked => { root.control("stop"); }
+                                    restart-clicked => { root.control("restart"); }
+                                }
+
+                                M3Button {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Remove";
+                                    variant: "danger";
+                                    compact: true;
+                                    enabled: root.instance-name != "";
+                                    clicked => { root.remove-instance(root.selected-id); }
+                                }
+                            }
+                        }
+
+                        // Active View Switcher
                         Rectangle {
-                            width: Theme.space-8; height: Theme.space-8; border-radius: Theme.radius-xs;
-                            background: root.daemon-ok ? Theme.online : Theme.crashed;
-                        }
-                        Text {
-                            text: root.daemon-info;
-                            color: Theme.muted-fg;
-                            font-size: Theme.text-sm;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { width: Theme.hairline; height: Theme.vsep; background: Theme.border; }
-                        Text {
-                            text: root.ws-live ? "console: connected" : "console: reconnecting";
-                            color: root.ws-live ? Theme.muted-fg : Theme.warn;
-                            font-size: Theme.text-sm;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: root.status;
-                            color: Theme.muted-fg;
-                            font-size: Theme.text-sm;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: "ring " + root.lines.length + "/1000";
-                            color: Theme.muted-fg;
-                            font-size: Theme.text-sm;
-                            vertical-alignment: center;
+                            vertical-stretch: 1;
+
+                            console-view := ConsoleView {
+                                visible: root.settings-tab == 0;
+                                width: parent.width;
+                                height: parent.height;
+                                lines: root.lines;
+                                stick <=> root.stick;
+                                sel-lo <=> root.sel-lo;
+                                sel-hi <=> root.sel-hi;
+                                ws-live: root.ws-live;
+                                instance-name: root.instance-name;
+                                cmd-text <=> root.cmd-text;
+                                console-filter <=> root.console-filter;
+                                console-filter-changed(v) => { root.console-filter-changed(v); }
+                                send-command(v) => { root.send-command(v); }
+                                cmd-history(d) => { root.cmd-history(d); }
+                                focus-console => { fs.focus(); }
+                            }
+
+                            if root.settings-tab == 1: SettingsView {
+                                width: parent.width;
+                                height: parent.height;
+                                settings-name <=> root.settings-name;
+                                settings-work-dir <=> root.settings-work-dir;
+                                settings-java <=> root.settings-java;
+                                settings-min-ram <=> root.settings-min-ram;
+                                settings-max-ram <=> root.settings-max-ram;
+                                settings-preset <=> root.settings-preset;
+                                settings-jvm-extra <=> root.settings-jvm-extra;
+                                settings-launch-mode <=> root.settings-launch-mode;
+                                settings-launch-args <=> root.settings-launch-args;
+                                settings-autostart <=> root.settings-autostart;
+                                settings-probe-host <=> root.settings-probe-host;
+                                settings-probe-port <=> root.settings-probe-port;
+                                settings-probe-query <=> root.settings-probe-query;
+                                settings-probe-timeout <=> root.settings-probe-timeout;
+                                settings-restart-policy <=> root.settings-restart-policy;
+                                settings-restart-max-retries <=> root.settings-restart-max-retries;
+                                settings-restart-backoff-base <=> root.settings-restart-backoff-base;
+                                settings-restart-backoff-max <=> root.settings-restart-backoff-max;
+                                settings-restart-reset-after <=> root.settings-restart-reset-after;
+                                settings-java-items <=> root.settings-java-items;
+                                settings-java-custom <=> root.settings-java-custom;
+                                settings-java-wrapper <=> root.settings-java-wrapper;
+                                settings-wrapper-supported: root.settings-wrapper-supported;
+                                settings-error: root.settings-error;
+                                settings-status: root.settings-status;
+                                settings-scan-note: root.settings-scan-note;
+                                settings-scan-error: root.settings-scan-error;
+                                settings-dirty: root.settings-dirty;
+                                settings-loading: root.settings-loading;
+                                touched => { root.settings-touched(); }
+                                save => { root.settings-save(); }
+                                revert => { root.settings-revert(); }
+                                scan-workdir => { root.settings-scan-workdir(); }
+                            }
+
+                            if root.settings-tab == 2: PropertiesView {
+                                width: parent.width;
+                                height: parent.height;
+                                properties-text <=> root.properties-text;
+                                properties-error: root.properties-error;
+                                properties-status: root.properties-status;
+                                properties-dirty: root.properties-dirty;
+                                properties-loading: root.properties-loading;
+                                touched => { root.properties-touched(); }
+                                save => { root.properties-save(); }
+                                revert => { root.properties-revert(); }
+                            }
+
+                            if root.settings-tab == 3: ModsView {
+                                width: parent.width;
+                                height: parent.height;
+                                mods-filtered: root.mods-filtered;
+                                mods-filter <=> root.mods-filter;
+                                mods-busy: root.mods-busy;
+                                mods-status: root.mods-status;
+                                mods-count: root.mods-count;
+                                mods-empty: root.mods-empty;
+                                mods-loading: root.mods-loading;
+                                touched => { root.mods-touched(); }
+                                toggle(name, next) => { root.mods-toggle(name, next); }
+                            }
+
+                            if root.settings-tab == 4: NotificationsView {
+                                width: parent.width;
+                                height: parent.height;
+                                notif-enabled <=> root.notif-enabled;
+                                notif-mode <=> root.notif-mode;
+                                notif-interval <=> root.notif-interval;
+                                notif-first-push <=> root.notif-first-push;
+                                notif-log-lines <=> root.notif-log-lines;
+                                notif-max-log-chars <=> root.notif-max-log-chars;
+                                notif-state-change-posts <=> root.notif-state-change-posts;
+                                notif-state-change-debounce <=> root.notif-state-change-debounce;
+                                notif-redact <=> root.notif-redact;
+                                notif-webhook-set: root.notif-webhook-set;
+                                notif-webhook <=> root.notif-webhook;
+                                notif-result: root.notif-result;
+                                notif-result-ok: root.notif-result-ok;
+                                notif-saving: root.notif-saving;
+                                notif-sending: root.notif-sending;
+                                notif-loaded: root.notif-loaded;
+                                notif-load-error: root.notif-load-error;
+                                notif-error: root.notif-error;
+                                notif-dirty: root.notif-dirty;
+                                notif-status: root.notif-status;
+                                touched => { root.notif-touched(); }
+                                save => { root.notif-save(); }
+                                revert => { root.notif-revert(); }
+                                send-test => { root.notif-test(); }
+                            }
+
+                            if root.settings-tab == 5: BackupsView {
+                                width: parent.width;
+                                height: parent.height;
+                                instance-name: root.instance-name;
+                                instance-id: root.selected-id;
+                                trigger-mode <=> root.backup-trigger-mode;
+                                trigger-engine <=> root.backup-trigger-engine;
+                                trigger-tag <=> root.backup-trigger-tag;
+                                busy: root.backups-busy;
+                                loading: root.backups-loading;
+                                summary: root.backups-summary;
+                                status-text: root.backups-status;
+                                error-text: root.backups-error;
+                                progress-active: root.backup-progress-active;
+                                progress-phase: root.backup-progress-phase;
+                                progress-bytes: root.backup-progress-bytes;
+                                progress-item: root.backup-progress-item;
+                                progress-ratio: root.backup-progress-ratio;
+                                progress-error: root.backup-progress-error;
+                                backups: root.backups;
+                                selected-backup-id: root.backups-selected-id;
+                                manifest-open: root.backup-manifest-open;
+                                manifest-loading: root.backup-manifest-loading;
+                                manifest-id: root.backup-manifest-id;
+                                manifest-worlds: root.backup-manifest-worlds;
+                                manifest-sha256: root.backup-manifest-sha256;
+                                manifest-remotes: root.backup-manifest-remotes;
+                                manifest-mod-count: root.backup-manifest-mod-count;
+                                manifest-mods: root.backup-manifest-mods;
+                                trigger-backup(m, e, t) => { root.backup-trigger(m, e, t); }
+                                prune-backups => { root.backup-prune(); }
+                                refresh-backups => { root.backup-refresh(); }
+                                toggle-pin(id, pinned) => { root.backup-toggle-pin(id, pinned); }
+                                inspect-manifest(id) => { root.backup-inspect-manifest(id); }
+                                close-manifest => { root.backup-close-manifest(); }
+                                verify-backup(id) => { root.backup-verify(id); }
+                                download-backup(id) => { root.backup-download(id); }
+                                request-restore(id) => { root.backup-request-restore(id); }
+                                request-delete(id, pinned) => { root.backup-request-delete(id, pinned); }
+                            }
+
+                            if root.settings-tab == 6: NodesView {
+                                width: parent.width;
+                                height: parent.height;
+                                nodes: root.nodes;
+                                new-name <=> root.nodes-new-name;
+                                new-url <=> root.nodes-new-url;
+                                new-token <=> root.nodes-new-token;
+                                nodes-error <=> root.nodes-view-error;
+                                add-node(n, u, t) => { root.nodes-add(n, u, t); }
+                                remove-node(id) => { root.nodes-remove(id); }
+                                retry-node(id) => { root.nodes-retry(id); }
+                            }
+
+                            if root.settings-tab == 7: ThemeStudioView {
+                                width: parent.width;
+                                height: parent.height;
+                                presets: root.theme-presets;
+                                accents: root.theme-accents;
+                                engine <=> root.theme-engine;
+                                active-preset-id <=> root.theme-preset-id;
+                                active-accent-id <=> root.theme-accent-id;
+                                active-preset-supports-accents: root.theme-preset-supports-accents;
+                                seed-hex <=> root.theme-seed-hex;
+                                scheme-variant <=> root.theme-scheme-variant;
+                                theme-mode <=> root.theme-mode;
+                                contrast-level <=> root.theme-contrast;
+                                reduced-motion <=> root.theme-reduced-motion;
+                                font-scale-label <=> root.theme-font-scale-label;
+                                contrast-grade: root.theme-contrast-grade;
+                                select-engine(e) => { root.theme-select-engine(e); }
+                                select-preset(p) => { root.theme-select-preset(p); }
+                                select-accent(a) => { root.theme-select-accent(a); }
+                                set-seed-hex(h) => { root.theme-set-seed-hex(h); }
+                                select-variant(v) => { root.theme-select-variant(v); }
+                                select-mode(m) => { root.theme-select-mode(m); }
+                                select-contrast(c) => { root.theme-select-contrast(c); }
+                                toggle-reduced-motion(r) => { root.theme-toggle-reduced-motion(r); }
+                                select-font-scale(s) => { root.theme-select-font-scale(s); }
+                            }
                         }
                     }
+                }
+            }
+
+            // ---- Status Bar ----
+            Rectangle {
+                height: 28px;
+                background: Theme.surface-container-low;
+                border-width: 0px;
+                HorizontalLayout {
+                    padding-left: Theme.space-16;
+                    padding-right: Theme.space-16;
+                    spacing: Theme.space-12;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: 10px;
+                        border-radius: Theme.shape-full;
+                        background: root.daemon-ok ? Theme.status-online : Theme.status-crashed;
+                    }
+                    Text {
+                        text: root.daemon-info;
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.label-sm;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { width: Theme.hairline; height: 14px; y: 7px; background: Theme.outline-variant; }
+                    Text {
+                        text: root.ws-live ? "console: connected" : "console: reconnecting";
+                        color: root.ws-live ? Theme.on-surface-variant : Theme.status-starting;
+                        font-size: Theme.label-sm;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.status;
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.label-sm;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "ring " + root.lines.length + "/1000";
+                        color: Theme.on-surface-variant;
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.label-sm;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
     }
 
-    // ---- confirm dialog (modal overlay) ----
-    Rectangle {
-        visible: root.confirm-open;
+    ConfirmDialog {
         width: parent.width;
         height: parent.height;
-        background: Theme.backdrop;
-        TouchArea { clicked => {} }
-        Rectangle {
-            x: parent.width / 2 - Theme.w-210;
-            y: parent.height / 2 - Theme.h-100;
-            width: Theme.w-420;
-            height: Theme.h-200;
-            background: Theme.card;
-            border-radius: Theme.space-8;
-            border-width: Theme.hairline;
-            border-color: Theme.border;
-            VerticalLayout {
-                padding: Theme.space-18;
-                spacing: Theme.space-12;
-                alignment: center;
-                Text {
-                    text: root.confirm-title;
-                    color: Theme.fg;
-                    font-size: Theme.text-lg;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: root.confirm-text;
-                    color: Theme.muted-fg;
-                    font-size: Theme.text-sm;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout { spacing: Theme.space-8; alignment: center;
-                    TokBtn {
-                        label: "No";
-                        clicked => { root.confirm-no(); }
-                    }
-                    TokBtn {
-                        label: "Yes";
-                        danger: root.confirm-action == "remove";
-                        clicked => { root.confirm-yes(); }
-                    }
-                }
-            }
+        open: root.confirm-open;
+        title: root.confirm-title;
+        message: root.confirm-text;
+        danger: root.confirm-action == "remove" || root.confirm-action == "delete-backup";
+        yes => { root.confirm-yes(); }
+        no => { root.confirm-no(); }
+    }
+
+    RestoreConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: root.backup-restore-open;
+        backup-id: root.backup-restore-id;
+        backup-timestamp: root.backup-restore-ts;
+        backup-sha256: root.backup-restore-sha256;
+        pre-restore-snapshot <=> root.backup-restore-pre-snapshot;
+        restart-after <=> root.backup-restore-restart-after;
+        confirm => {
+            root.backup-confirm-restore(
+                root.backup-restore-id,
+                root.backup-restore-pre-snapshot,
+                root.backup-restore-restart-after,
+            );
         }
+        cancel => { root.backup-cancel-restore(); }
     }
 
     Timer {
         interval: 50ms;
-        running: true;
+        running: root.settings-tab == 0;
         triggered => {
-            if (root.stick && lv.content-height > lv.visible-height) {
-                lv.content-y = lv.visible-height - lv.content-height;
+            if (root.settings-tab == 0) {
+                console-view.sync-stick();
             }
         }
     }
-    // `init` runs before the Wayland surface is mapped; without this
-    // deferred focus the window receives keys but no element owns focus,
-    // so Ctrl+C/Ctrl+L would be dead until the first mouse click.
+
     focus-timer := Timer {
         interval: 300ms;
         running: true;
@@ -1700,56 +761,19 @@ export component App inherits Window {
             self.running = false;
         }
     }
+
     init => {
         fs.focus();
     }
-}
-
-// Add-instance wizard dialog (P1 chunk 2). Four steps: identity → Java →
-// RAM/preset → launch mode/args/review. Owns its fields as properties so
-// the Rust side can reset them on open and read them on submit.
-component BtnWiz inherits Rectangle {
-    in property <string> label: "";
-    in property <bool> primary: false;
-    in property <bool> enabled: true;
-    callback clicked;
-    height: Theme.h-32;
-    width: max(Theme.w-88, txt.preferred-width + Theme.space-24);
-    border-radius: Theme.space-6;
-    border-width: Theme.hairline;
-    border-color: !root.enabled ? Theme.border : (root.primary ? Theme.accent : Theme.border);
-    background: (!root.enabled || root.primary) ? Theme.card-hover : Theme.card;
-    ta := TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
-    }
-    txt := Text {
-        text: root.label;
-        color: !root.enabled ? Theme.muted-fg : (root.primary ? Theme.accent-text : Theme.fg);
-        font-size: Theme.text-base;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-component ErrorTextWiz inherits Text {
-    in property <string> content: "";
-    text: root.content;
-    color: Theme.err;
-    font-size: Theme.text-sm;
-    overflow: elide;
 }
 
 export component WizardWindow inherits Window {
     title: "Add instance — Minewrap";
     min-width: Theme.wiz-min-w;
     min-height: Theme.wiz-min-h;
-    background: Theme.bg;
+    background: Theme.surface;
     default-font-family: "Noto Sans";
-    default-font-size: Theme.text-base;
+    default-font-size: Theme.body-lg;
 
     in-out property <string> wiz-id: "";
     in-out property <string> wiz-name: "";
@@ -1773,9 +797,6 @@ export component WizardWindow inherits Window {
     callback scan-workdir;
     callback detect-java;
 
-    property <color> muted-fg: Theme.muted-fg;
-    property <color> err: Theme.err;
-
     FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape) {
@@ -1786,165 +807,203 @@ export component WizardWindow inherits Window {
         }
 
         VerticalLayout {
-            padding: Theme.space-16;
-            spacing: Theme.space-12;
+            padding: Theme.space-24;
+            spacing: Theme.space-16;
 
-            Text {
-                text: "Add instance";
-                font-size: Theme.text-wizard;
-                color: Theme.fg;
-            }
-            Text {
-                text: "step " + root.wiz-step + "/4";
-                color: root.muted-fg;
-                font-size: Theme.text-sm;
+            HorizontalLayout {
+                spacing: Theme.space-12;
+                Text {
+                    text: "Add instance";
+                    font-size: Theme.headline-sm;
+                    font-weight: 600;
+                    color: Theme.on-surface;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                TelemetryChip {
+                    y: (parent.height - self.height) / 2;
+                    label: "Step " + root.wiz-step + " / 4";
+                    accent-color: Theme.primary;
+                }
             }
 
-                        // ---- step 1: identity ----
-            VerticalLayout { visible: root.wiz-step == 1; spacing: Theme.space-8;
-                Text { text: "ID"; color: root.muted-fg; font-size: Theme.text-sm; }
-                LineEdit {
-                    text <=> root.wiz-id;
-                    placeholder-text: "survival";
-                    font-family: "Noto Sans Mono";
-                    font-size: Theme.text-base;
-                    accepted => { root.submit(); }
+            // M3 Stepper progress bar
+            HorizontalLayout {
+                spacing: Theme.space-6;
+                for s in [1, 2, 3, 4]: Rectangle {
+                    height: 4px;
+                    horizontal-stretch: 1;
+                    border-radius: Theme.shape-full;
+                    background: s <= root.wiz-step ? Theme.primary : Theme.surface-container-highest;
+                    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
                 }
-                Text { text: "Display name (optional)"; color: root.muted-fg; font-size: Theme.text-sm; }
-                LineEdit {
-                    text <=> root.wiz-name;
-                    placeholder-text: "Survival";
-                    font-size: Theme.text-base;
-                    accepted => { root.submit(); }
-                }
-                Text { text: "Work dir"; color: root.muted-fg; font-size: Theme.text-sm; }
-                HorizontalLayout { spacing: Theme.space-8;
-                    LineEdit {
-                        text <=> root.wiz-work-dir;
-                        placeholder-text: "/srv/minecraft/survival";
+            }
+
+            // ---- step 1: identity ----
+            if root.wiz-step == 1: TonalCard {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-10;
+                    Text { text: "ID"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    M3TextField {
+                        text <=> root.wiz-id;
+                        placeholder-text: "survival";
                         font-family: "Noto Sans Mono";
-                        font-size: Theme.text-base;
-                        horizontal-stretch: 1;
                         accepted => { root.submit(); }
                     }
-                    BtnWiz {
-                        label: "Scan";
-                        enabled: root.wiz-work-dir != "" && !root.wiz-busy;
-                        clicked => { root.scan-workdir(); }
+                    Text { text: "Display name (optional)"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    M3TextField {
+                        text <=> root.wiz-name;
+                        placeholder-text: "Survival";
+                        accepted => { root.submit(); }
                     }
+                    Text { text: "Work dir"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        M3TextField {
+                            text <=> root.wiz-work-dir;
+                            placeholder-text: "/srv/minecraft/survival";
+                            font-family: "Noto Sans Mono";
+                            horizontal-stretch: 1;
+                            accepted => { root.submit(); }
+                        }
+                        M3Button {
+                            label: "Scan";
+                            variant: "tonal";
+                            enabled: root.wiz-work-dir != "" && !root.wiz-busy;
+                            clicked => { root.scan-workdir(); }
+                        }
+                    }
+                    if root.wiz-scan-note != "": Text {
+                        text: root.wiz-scan-note;
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.body-md;
+                    }
+                    if root.wiz-error != "": ErrorText { content: root.wiz-error; }
                 }
-                Text { visible: root.wiz-scan-note != ""; text: root.wiz-scan-note; color: root.muted-fg; font-size: Theme.text-sm; }
-                ErrorTextWiz { visible: root.wiz-error != ""; content: root.wiz-error; }
             }
 
             // ---- step 2: Java ----
-            VerticalLayout { visible: root.wiz-step == 2; spacing: Theme.space-8;
-                Text { text: "Java runtime"; color: root.muted-fg; font-size: Theme.text-sm; }
-                ComboBox {
-                    model: root.wiz-java-items;
-                    current-value <=> root.wiz-java;
-                    horizontal-stretch: 1;
-                }
-                BtnWiz {
-                    label: "Rescan";
-                    enabled: !root.wiz-busy;
-                    clicked => { root.detect-java(); }
-                }
-                HorizontalLayout { visible: root.wiz-java == "Custom path…";
-                    LineEdit {
+            if root.wiz-step == 2: TonalCard {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-10;
+                    Text { text: "Java runtime"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    M3Select {
+                        model: root.wiz-java-items;
+                        current-value <=> root.wiz-java;
+                    }
+                    M3Button {
+                        label: "Rescan";
+                        variant: "tonal";
+                        enabled: !root.wiz-busy;
+                        clicked => { root.detect-java(); }
+                    }
+                    if root.wiz-java == "Custom path…": M3TextField {
                         text <=> root.wiz-java-custom;
                         placeholder-text: "/path/to/bin/java";
                         font-family: "Noto Sans Mono";
-                        font-size: Theme.text-base;
-                        horizontal-stretch: 1;
-                        // Keep the sentinel selected; Rust resolves it on submit.
                         accepted => { root.submit(); }
                     }
+                    if root.wiz-error != "": ErrorText { content: root.wiz-error; }
                 }
-                ErrorTextWiz { visible: root.wiz-error != ""; content: root.wiz-error; }
             }
 
             // ---- step 3: RAM + preset ----
-            VerticalLayout { visible: root.wiz-step == 3; spacing: Theme.space-8;
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text { text: "Min RAM (MiB)"; color: root.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                    LineEdit {
-                        text <=> root.wiz-min-ram;
-                        placeholder-text: "256";
-                        font-size: Theme.text-base;
-                        width: Theme.w-120;
-                        accepted => { root.submit(); }
+            if root.wiz-step == 3: TonalCard {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-10;
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Min RAM (MiB)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.wiz-min-ram;
+                            placeholder-text: "256";
+                            width: 130px;
+                            accepted => { root.submit(); }
+                        }
                     }
-                }
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text { text: "Max RAM (MiB)"; color: root.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                    LineEdit {
-                        text <=> root.wiz-max-ram;
-                        placeholder-text: "512";
-                        font-size: Theme.text-base;
-                        width: Theme.w-120;
-                        accepted => { root.submit(); }
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Max RAM (MiB)"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.wiz-max-ram;
+                            placeholder-text: "512";
+                            width: 130px;
+                            accepted => { root.submit(); }
+                        }
                     }
-                }
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text { text: "Preset"; color: root.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                    ComboBox {
-                        model: ["none", "aikar", "custom"];
-                        current-value <=> root.wiz-preset;
-                        horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Preset"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                        M3Select {
+                            model: ["none", "aikar", "custom"];
+                            current-value <=> root.wiz-preset;
+                            horizontal-stretch: 1;
+                        }
                     }
+                    if root.wiz-error != "": ErrorText { content: root.wiz-error; }
                 }
-                ErrorTextWiz { visible: root.wiz-error != ""; content: root.wiz-error; }
             }
 
             // ---- step 4: launch mode / args / review ----
-            VerticalLayout { visible: root.wiz-step == 4; spacing: Theme.space-8;
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text { text: "Launch mode"; color: root.muted-fg; font-size: Theme.text-sm; width: Theme.w-120; }
-                    ComboBox {
-                        model: ["jar", "args-file", "custom"];
-                        current-value <=> root.wiz-launch-mode;
-                        horizontal-stretch: 1;
+            if root.wiz-step == 4: TonalCard {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: Theme.space-16;
+                    spacing: Theme.space-10;
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Launch mode"; color: Theme.on-surface-variant; font-size: Theme.body-md; width: 130px; vertical-alignment: center; }
+                        M3Select {
+                            model: ["jar", "args-file", "custom"];
+                            current-value <=> root.wiz-launch-mode;
+                            horizontal-stretch: 1;
+                        }
                     }
+                    Text { text: "Launch args"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    M3TextField {
+                        text <=> root.wiz-launch-args;
+                        placeholder-text: "-jar server.jar nogui";
+                        font-family: "Noto Sans Mono";
+                        accepted => { root.submit(); }
+                    }
+                    M3Checkbox {
+                        checked <=> root.wiz-autostart;
+                        text: "Auto-start";
+                    }
+                    Text {
+                        text: "Final: -Xms" + root.wiz-min-ram + " -Xmx" + root.wiz-max-ram
+                            + (root.wiz-preset == "aikar" ? " (Aikar's flags)" : "");
+                        color: Theme.on-surface-variant;
+                        font-family: "Noto Sans Mono";
+                        font-size: Theme.label-sm;
+                    }
+                    if root.wiz-error != "": ErrorText { content: root.wiz-error; }
                 }
-                Text { text: "Launch args"; color: root.muted-fg; font-size: Theme.text-sm; }
-                LineEdit {
-                    text <=> root.wiz-launch-args;
-                    placeholder-text: "-jar server.jar nogui";
-                    font-family: "Noto Sans Mono";
-                    font-size: Theme.text-base;
-                    accepted => { root.submit(); }
-                }
-                CheckBox {
-                    checked <=> root.wiz-autostart;
-                    text: "Auto-start";
-                }
-                Text {
-                    text: "Final: -Xms" + root.wiz-min-ram + " -Xmx" + root.wiz-max-ram
-                        + (root.wiz-preset == "aikar" ? " (Aikar's flags)" : "");
-                    color: root.muted-fg;
-                    font-size: Theme.text-sm;
-                }
-                ErrorTextWiz { visible: root.wiz-error != ""; content: root.wiz-error; }
             }
 
-// ---- actions ----
-            HorizontalLayout { spacing: Theme.space-8;
-                BtnWiz {
+            // ---- actions ----
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                M3Button {
                     label: "Back";
-                    primary: false;
+                    variant: "outlined";
                     enabled: root.wiz-step > 1 && !root.wiz-busy;
                     clicked => { root.wiz-step = root.wiz-step - 1; }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                BtnWiz {
+                M3Button {
                     label: "Cancel";
-                    primary: false;
+                    variant: "text";
                     clicked => { root.cancel(); }
                 }
-                BtnWiz {
-                    label: (root.wiz-step == 4 ? "Add instance" : "Next");
-                    primary: true;
+                M3Button {
+                    label: root.wiz-step == 4 ? "Add instance" : "Next";
+                    variant: "filled";
                     enabled: !root.wiz-busy;
                     clicked => {
                         if (root.wiz-step == 4) {
@@ -1959,17 +1018,13 @@ export component WizardWindow inherits Window {
     }
 }
 
-/// Nodes panel: registry table (name, url, state, retry/remove) plus the
-/// Add remote node form. Lazy-created and shown from the sidebar
-/// ("+ Add node") — like the wizard, a window must not be created before
-/// `run()` on the winit-wayland + software-renderer path.
 export component NodesWindow inherits Window {
     title: "Nodes — Minewrap";
     width: 740px;
     height: 560px;
-    background: Theme.bg;
+    background: Theme.surface;
     default-font-family: "Noto Sans";
-    default-font-size: Theme.text-base;
+    default-font-size: Theme.body-lg;
 
     in-out property <[NodeRow]> nodes: [];
     in-out property <string> new-name: "";
@@ -1981,13 +1036,6 @@ export component NodesWindow inherits Window {
     callback remove-node(string);
     callback retry-node(string);
 
-    pure function dot-color(code: int) -> color {
-        return code == 0 ? Theme.online
-            : code == 1 || code == 2 ? Theme.warn
-            : code == 4 || code == 5 ? Theme.crashed
-            : Theme.offline;
-    }
-
     VerticalLayout {
         padding: Theme.space-16;
         spacing: Theme.space-12;
@@ -1996,176 +1044,28 @@ export component NodesWindow inherits Window {
             spacing: Theme.space-8;
             Text {
                 text: "Nodes";
-                color: Theme.fg;
-                font-size: Theme.text-xl;
+                color: Theme.on-surface;
+                font-size: Theme.headline-sm;
+                font-weight: 600;
             }
             Rectangle { horizontal-stretch: 1; }
-            Btn2 {
+            M3Button {
                 label: "Close";
+                variant: "outlined";
                 clicked => { root.hide(); }
             }
         }
 
-        ScrollView {
+        NodesView {
             vertical-stretch: 1;
-            VerticalLayout { spacing: Theme.space-6;
-                for node in root.nodes: Rectangle {
-                    height: Theme.h-44;
-                    background: (ta.has-hover ? Theme.card-hover : transparent);
-                    border-radius: Theme.space-6;
-                    // Row hover TouchArea must be declared BEFORE the
-                    // HorizontalLayout: later elements stack on top, so the
-                    // Retry/Remove TokBtns (with their own TouchAreas) stay
-                    // clickable. Declaring it after (as P1-C3's mods-row bug)
-                    // swallows every click in the row.
-                    ta := TouchArea {
-                        width: parent.width;
-                        height: parent.height;
-                        clicked => {}
-                    }
-                    HorizontalLayout {
-                        padding-left: Theme.space-8;
-                        padding-right: Theme.space-8;
-                        spacing: Theme.space-8;
-                        Rectangle {
-                            width: Theme.space-8;
-                            height: Theme.space-8;
-                            border-radius: Theme.radius-xs;
-                            background: root.dot-color(node.code);
-                        }
-                        Text {
-                            text: node.name;
-                            color: Theme.fg;
-                            font-size: Theme.text-base;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        Text {
-                            text: node.url;
-                            color: Theme.muted-fg;
-                            font-family: "Noto Sans Mono";
-                            font-size: Theme.text-xs;
-                            width: Theme.w-240;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: node.state;
-                            color: Theme.muted-fg;
-                            font-size: Theme.text-xs;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                        TokBtn {
-                            label: "Retry";
-                            enabled: node.code != 0;
-                            clicked => { root.retry-node(node.id); }
-                        }
-                        TokBtn {
-                            label: "Remove";
-                            danger: true;
-                            enabled: !node.is_local;
-                            clicked => { root.remove-node(node.id); }
-                        }
-                    }
-                }
-            }
-        }
-
-        Rectangle {
-            background: Theme.card;
-            border-radius: Theme.space-6;
-            border-width: Theme.hairline;
-            border-color: Theme.border;
-            VerticalLayout {
-                spacing: Theme.space-8;
-                padding: Theme.space-10;
-
-                Text {
-                    text: "Add remote node";
-                    color: Theme.muted-fg;
-                    font-size: Theme.text-sm;
-                }
-
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text {
-                        text: "Name";
-                        color: Theme.muted-fg;
-                        font-size: Theme.text-sm;
-                        width: Theme.w-120;
-                        vertical-alignment: center;
-                    }
-                    LineEdit {
-                        text <=> root.new-name;
-                        placeholder-text: "Home server";
-                        horizontal-stretch: 1;
-                        font-size: Theme.text-base;
-                        edited => { root.nodes-error = ""; }
-                    }
-                }
-
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text {
-                        text: "URL";
-                        color: Theme.muted-fg;
-                        font-size: Theme.text-sm;
-                        width: Theme.w-120;
-                        vertical-alignment: center;
-                    }
-                    LineEdit {
-                        text <=> root.new-url;
-                        placeholder-text: "http://127.0.0.1:8391";
-                        font-family: "Noto Sans Mono";
-                        horizontal-stretch: 1;
-                        font-size: Theme.text-base;
-                        edited => { root.nodes-error = ""; }
-                    }
-                }
-
-                HorizontalLayout { spacing: Theme.space-8;
-                    Text {
-                        text: "Token";
-                        color: Theme.muted-fg;
-                        font-size: Theme.text-sm;
-                        width: Theme.w-120;
-                        vertical-alignment: center;
-                    }
-                    LineEdit {
-                        text <=> root.new-token;
-                        placeholder-text: "Bearer token from the remote minewrapd";
-                        font-family: "Noto Sans Mono";
-                        horizontal-stretch: 1;
-                        font-size: Theme.text-base;
-                        edited => { root.nodes-error = ""; }
-                    }
-                }
-
-                Text {
-                    visible: root.nodes-error != "";
-                    text: root.nodes-error;
-                    color: Theme.err;
-                    font-size: Theme.text-sm;
-                }
-
-                HorizontalLayout { spacing: Theme.space-8;
-                    Btn2 {
-                        label: "Add node";
-                        primary: true;
-                        enabled: root.new-url != "";
-                        clicked => {
-                            root.add-node(root.new-name, root.new-url, root.new-token);
-                        }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-
-                Text {
-                    text: "The token is stored in nodes.json (mode 0600) and is never shown again.";
-                    color: Theme.muted-fg;
-                    font-size: Theme.text-xs;
-                }
-            }
+            nodes: root.nodes;
+            new-name <=> root.new-name;
+            new-url <=> root.new-url;
+            new-token <=> root.new-token;
+            nodes-error <=> root.nodes-error;
+            add-node(n, u, t) => { root.add-node(n, u, t); }
+            remove-node(id) => { root.remove-node(id); }
+            retry-node(id) => { root.retry-node(id); }
         }
     }
-
 }

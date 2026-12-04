@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use minewrap_remote::types::{
-    DiscordTestResponse, HealthResponse, JavaRuntimeDto, LogLineDto, ModDto, MinewrapError,
-    NodeState, LOCAL_NODE_ID,
+    BackupListResponse, BackupManifestDto, BackupProgressDto, BackupRecordDto,
+    DiscordTestResponse, HealthResponse, JavaRuntimeDto, LogLineDto, MinewrapError, ModDto,
+    NodeState, PruneReportDto, RestoreBackupRequest, TriggerBackupRequest, LOCAL_NODE_ID,
 };
 use crate::nodes::{NodeInstances, NodeService};
 use serde_json::Value;
@@ -60,6 +61,48 @@ pub enum Cmd {
     },
     /// Remove a remote node from the registry.
     RemoveNode(String),
+    /// `GET …/backups`
+    ListBackups(String, String),
+    /// `POST …/backups`
+    TriggerBackup {
+        node: String,
+        instance: String,
+        mode: String,
+        engine: String,
+        tag: Option<String>,
+    },
+    /// `GET …/backups/{backup_id}`
+    GetBackupManifest(String, String, String),
+    /// `PATCH …/backups/{backup_id}`
+    PinBackup {
+        node: String,
+        instance: String,
+        backup_id: String,
+        pinned: bool,
+    },
+    /// `DELETE …/backups/{backup_id}?force={force}`
+    DeleteBackup {
+        node: String,
+        instance: String,
+        backup_id: String,
+        force: bool,
+    },
+    /// `POST …/backups/{backup_id}/restore`
+    RestoreBackup {
+        node: String,
+        instance: String,
+        backup_id: String,
+        skip_safety_snapshot: bool,
+        restart_after: bool,
+    },
+    /// `POST …/backups/prune?dry_run={dry_run}`
+    PruneBackups {
+        node: String,
+        instance: String,
+        dry_run: bool,
+    },
+    /// Build authenticated download URL for `{node}/{instance}/{backup_id}`.
+    GetBackupDownloadUrl(String, String, String),
 }
 
 /// Messages sent from the runtime to the UI thread.
@@ -71,6 +114,7 @@ pub enum UiMsg {
     Health(Result<HealthResponse, String>),
     WsState(bool),
     Lines {
+        node_id: String,
         instance: String,
         lines: Vec<LogLineDto>,
     },
@@ -99,8 +143,39 @@ pub enum UiMsg {
     DiscordTestFetched(Result<DiscordTestResponse, String>),
     /// Result of `detect_java`.
     JavaRuntimes(Result<Vec<JavaRuntimeDto>, String>),
-    /// Result of `scan_workdir`.
+    /// Result of `add_remote_node` (carries the status notice or error).
+    NodeAdded(Result<String, String>),
     WorkDirScan(Result<Value, String>),
+    /// Result of `GET …/backups`.
+    BackupsFetched(Result<BackupListResponse, String>),
+    /// Result of `POST …/backups`.
+    BackupTriggered(Result<BackupProgressDto, String>),
+    /// Result of `GET …/backups/{backup_id}`.
+    BackupManifestFetched(Result<BackupManifestDto, String>),
+    /// Result of `PATCH …/backups/{backup_id}`.
+    BackupPinned(Result<BackupRecordDto, String>),
+    /// Result of `DELETE …/backups/{backup_id}`.
+    BackupDeleted(Result<String, String>),
+    /// Result of `POST …/backups/{backup_id}/restore`.
+    BackupRestoreStarted(Result<BackupProgressDto, String>),
+    /// Result of `POST …/backups/prune`.
+    BackupsPruned(Result<PruneReportDto, String>),
+    /// Download URL for a backup archive.
+    BackupDownloadUrl(Result<String, String>),
+    /// Live `backup_progress` event from `/events` WS.
+    BackupProgress {
+        node_id: String,
+        progress: BackupProgressDto,
+    },
+    /// Live `backup_completed` event from `/events` WS.
+    BackupCompleted {
+        node_id: String,
+        instance_id: String,
+        job_id: String,
+        backup_id: Option<String>,
+        success: bool,
+        error: Option<String>,
+    },
 }
 
 /// Spawn the runtime thread. Returns immediately; the thread lives until
@@ -118,8 +193,9 @@ pub fn spawn(
             rt.block_on(async move {
                 let poll = poll_loop(svc.clone(), tx.clone());
                 let console = console_loop(svc.clone(), selected.clone(), tx.clone());
+                let events = events_loop(svc.clone(), selected, tx.clone());
                 let cmds = command_loop(svc, commands, tx);
-                tokio::join!(poll, console, cmds);
+                tokio::join!(poll, console, events, cmds);
             });
         })
         .expect("spawn network thread")
@@ -145,40 +221,28 @@ async fn poll_once(
     let Ok(nodes) = svc.list_nodes() else {
         return;
     };
-    let mut all = Vec::new();
-    for node in &nodes {
-        let state = match svc.probe_node(&node.id).await {
-            Ok(s) => s,
-            Err(e) => minewrap_remote::RemoteClient::state_from_error(&e),
+    let all = futures_util::future::join_all(nodes.into_iter().map(|node| async move {
+        let health = svc.probe_node_health(&node.id).await;
+        let state = match &health {
+            Ok(_) => NodeState::Connected,
+            Err(e) => minewrap_remote::RemoteClient::state_from_error(e),
         };
         let _ = tx.send(UiMsg::NodeState(node.id.clone(), state));
-        let instances = match svc.list_instances(&node.id).await {
-            Ok(l) => l,
-            Err(_) => Vec::new(),
-        };
-        all.push(NodeInstances {
-            node: node.clone(),
-            instances,
-        });
-        // The status bar (daemon connected/offline + api version) reflects
-        // the local node only.
         if node.id == LOCAL_NODE_ID {
-            match svc.health(&node.id).await {
-                Ok(h) => {
-                    // `health()` returns an `Action`; map it to a
-                    // `HealthResponse` for the status bar.
-                    let _ = tx.send(UiMsg::Health(Ok(HealthResponse {
-                        status: "ok".into(),
-                        api_version: h.detail.unwrap_or_default(),
-                        daemon_version: "".into(),
-                    })));
-                }
-                Err(e) => {
-                    let _ = tx.send(UiMsg::Health(Err(e.to_string())));
-                }
-            }
+            let msg = match &health {
+                Ok(h) => Ok(h.clone()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiMsg::Health(msg));
         }
-    }
+        let instances = if health.is_ok() {
+            svc.list_instances(&node.id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        NodeInstances { node, instances }
+    }))
+    .await;
     let _ = tx.send(UiMsg::Instances(all));
 }
 
@@ -243,7 +307,18 @@ async fn console_loop(
         // REST `since_seq` backfill first (covers time spent disconnected);
         // the socket's initial `log` message replays the tail again and the
         // seq guard drops the overlap.
-        match client.logs_typed(&instance, 200, last_seq).await {
+        let backfill = tokio::select! {
+            changed = selected.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                current = selected.borrow().clone();
+                last_seq = 0;
+                continue;
+            }
+            res = client.logs_typed(&instance, 200, last_seq) => res,
+        };
+        match backfill {
             Ok(lines) => {
                 let fresh: Vec<LogLineDto> = lines
                     .into_iter()
@@ -254,6 +329,7 @@ async fn console_loop(
                 }
                 if !fresh.is_empty() {
                     let _ = tx.send(UiMsg::Lines {
+                        node_id: node_id.clone(),
                         instance: instance.clone(),
                         lines: fresh,
                     });
@@ -265,7 +341,18 @@ async fn console_loop(
         }
 
         let mut selection_changed = false;
-        match client.console_connect(&instance).await {
+        let connect = tokio::select! {
+            changed = selected.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                current = selected.borrow().clone();
+                last_seq = 0;
+                continue;
+            }
+            res = client.console_connect(&instance) => res,
+        };
+        match connect {
             Ok(mut socket) => {
                 let _ = tx.send(UiMsg::WsState(true));
                 loop {
@@ -292,6 +379,7 @@ async fn console_loop(
                                     }
                                     if !fresh.is_empty() {
                                         let _ = tx.send(UiMsg::Lines {
+                                            node_id: node_id.clone(),
                                             instance: instance.clone(),
                                             lines: fresh,
                                         });
@@ -316,7 +404,16 @@ async fn console_loop(
         if selection_changed {
             continue;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::select! {
+            changed = selected.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                current = selected.borrow().clone();
+                last_seq = 0;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
     }
 }
 
@@ -344,6 +441,166 @@ fn parse_ws_text(text: &str) -> Vec<LogLineDto> {
     msg.lines
 }
 
+#[derive(Debug)]
+enum EventWsPayload {
+    BackupProgress(BackupProgressDto),
+    BackupCompleted {
+        instance_id: String,
+        job_id: String,
+        backup_id: Option<String>,
+        success: bool,
+        error: Option<String>,
+    },
+}
+
+/// Parse `/events` WebSocket JSON for `backup_progress` and `backup_completed`.
+fn parse_event_ws_text(text: &str) -> Option<EventWsPayload> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    let kind = val.get("type")?.as_str()?;
+    match kind {
+        "backup_progress" => {
+            let progress: BackupProgressDto = serde_json::from_value(val).ok()?;
+            Some(EventWsPayload::BackupProgress(progress))
+        }
+        "backup_completed" => {
+            #[derive(serde::Deserialize)]
+            struct CompletedMsg {
+                instance_id: String,
+                job_id: String,
+                #[serde(default)]
+                backup_id: Option<String>,
+                success: bool,
+                #[serde(default)]
+                error: Option<String>,
+            }
+            let c: CompletedMsg = serde_json::from_value(val).ok()?;
+            Some(EventWsPayload::BackupCompleted {
+                instance_id: c.instance_id,
+                job_id: c.job_id,
+                backup_id: c.backup_id,
+                success: c.success,
+                error: c.error,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Subscribe to `/events` WebSocket on the selected node for live backup
+/// progress and completion events. Reconnects only when `node_id` changes
+/// or the socket drops.
+async fn events_loop(
+    svc: Arc<NodeService>,
+    mut selected: watch::Receiver<Option<(String, String)>>,
+    tx: std::sync::mpsc::Sender<UiMsg>,
+) {
+    let mut current_node: Option<String> =
+        selected.borrow().as_ref().map(|(n, _)| n.clone());
+    loop {
+        let Some(node_id) = current_node.clone() else {
+            if selected.changed().await.is_err() {
+                return;
+            }
+            current_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+            continue;
+        };
+
+        let Ok(client) = svc.client_of(&node_id, false) else {
+            tokio::select! {
+                changed = selected.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    current_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            continue;
+        };
+
+        let mut node_changed = false;
+        let connect = tokio::select! {
+            changed = selected.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+                if next_node.as_deref() != Some(&node_id) {
+                    current_node = next_node;
+                    continue;
+                }
+                None
+            }
+            res = client.events_connect() => Some(res),
+        };
+
+        if let Some(Ok((mut socket, _))) = connect {
+            loop {
+                tokio::select! {
+                    changed = selected.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let next_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+                        if next_node.as_deref() != Some(&node_id) {
+                            current_node = next_node;
+                            node_changed = true;
+                            break;
+                        }
+                    }
+                    msg = socket.next() => {
+                        match msg {
+                            Some(Ok(Message::Text(text))) => {
+                                match parse_event_ws_text(&text) {
+                                    Some(EventWsPayload::BackupProgress(progress)) => {
+                                        let _ = tx.send(UiMsg::BackupProgress {
+                                            node_id: node_id.clone(),
+                                            progress,
+                                        });
+                                    }
+                                    Some(EventWsPayload::BackupCompleted {
+                                        instance_id,
+                                        job_id,
+                                        backup_id,
+                                        success,
+                                        error,
+                                    }) => {
+                                        let _ = tx.send(UiMsg::BackupCompleted {
+                                            node_id: node_id.clone(),
+                                            instance_id,
+                                            job_id,
+                                            backup_id,
+                                            success,
+                                            error,
+                                        });
+                                    }
+                                    None => {}
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                            Some(Err(_)) | None => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        if node_changed {
+            continue;
+        }
+
+        tokio::select! {
+            changed = selected.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                current_node = selected.borrow().as_ref().map(|(n, _)| n.clone());
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
 /// UI → REST: start/stop/restart, stdin commands and instance/node
 /// lifecycle, all routed to the right node's client.
 async fn command_loop(
@@ -367,18 +624,25 @@ async fn command_loop(
                             .get("ok")
                             .and_then(|x| x.as_bool())
                             .or_else(|| v.get("accepted").and_then(|x| x.as_bool()))
-                            .unwrap_or(true);
+                            .unwrap_or(false);
                         let detail = v
                             .get("detail")
                             .and_then(|x| x.as_str())
                             .unwrap_or_default();
                         if ok {
-                            let _ = tx.send(UiMsg::Notice(format!(
-                                "{action}: accepted{}",
-                                if detail.is_empty() { "" } else { " — " }
-                            )));
+                            let msg = if detail.is_empty() {
+                                format!("{action}: accepted")
+                            } else {
+                                format!("{action}: accepted — {detail}")
+                            };
+                            let _ = tx.send(UiMsg::Notice(msg));
                         } else {
-                            let _ = tx.send(UiMsg::Error(format!("{action}: {detail}")));
+                            let msg = if detail.is_empty() {
+                                format!("{action}: rejected")
+                            } else {
+                                format!("{action}: {detail}")
+                            };
+                            let _ = tx.send(UiMsg::Error(msg));
                         }
                     }
                     Err(e) => {
@@ -399,7 +663,8 @@ async fn command_loop(
                         let accepted = v
                             .get("accepted")
                             .and_then(|x| x.as_bool())
-                            .unwrap_or(true);
+                            .or_else(|| v.get("ok").and_then(|x| x.as_bool()))
+                            .unwrap_or(false);
                         if accepted {
                             let _ = tx.send(UiMsg::Notice(format!("sent: {text}")));
                         } else {
@@ -624,10 +889,10 @@ async fn command_loop(
                         }
                     }
                     refresh_instances(&svc, &tx).await;
-                    let _ = tx.send(UiMsg::Notice(format!("node {} added", summary.name)));
+                    let _ = tx.send(UiMsg::NodeAdded(Ok(format!("node {} added", summary.name))));
                 }
                 Err(e) => {
-                    let _ = tx.send(UiMsg::Error(format!("add node: {e}")));
+                    let _ = tx.send(UiMsg::NodeAdded(Err(format!("add node: {e}"))));
                 }
             },
             Cmd::RemoveNode(ref id) => match svc.remove_remote_node(id) {
@@ -642,6 +907,166 @@ async fn command_loop(
                     let _ = tx.send(UiMsg::Error(format!("remove node: {e}")));
                 }
             },
+            Cmd::ListBackups(ref node, ref id) => match svc.client_of(node, false) {
+                Ok(client) => match client.list_backups(id).await {
+                    Ok(resp) => {
+                        let _ = tx.send(UiMsg::BackupsFetched(Ok(resp)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupsFetched(Err(format!("list backups: {e}"))));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupsFetched(Err(format!("list backups: {e}"))));
+                }
+            },
+            Cmd::TriggerBackup {
+                ref node,
+                ref instance,
+                ref mode,
+                ref engine,
+                ref tag,
+            } => match svc.client_of(node, false) {
+                Ok(client) => {
+                    let req = TriggerBackupRequest {
+                        mode: Some(mode.clone()),
+                        tag: tag.clone(),
+                        engine: Some(engine.clone()),
+                    };
+                    match client.trigger_backup(instance, &req).await {
+                        Ok(progress) => {
+                            let _ = tx.send(UiMsg::BackupTriggered(Ok(progress)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiMsg::BackupTriggered(Err(format!(
+                                "trigger backup: {e}"
+                            ))));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupTriggered(Err(format!("trigger backup: {e}"))));
+                }
+            },
+            Cmd::GetBackupManifest(ref node, ref instance, ref backup_id) => {
+                match svc.client_of(node, false) {
+                    Ok(client) => match client.get_backup_manifest(instance, backup_id).await {
+                        Ok(manifest) => {
+                            let _ = tx.send(UiMsg::BackupManifestFetched(Ok(manifest)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiMsg::BackupManifestFetched(Err(format!(
+                                "get backup manifest: {e}"
+                            ))));
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupManifestFetched(Err(format!(
+                            "get backup manifest: {e}"
+                        ))));
+                    }
+                }
+            }
+            Cmd::PinBackup {
+                ref node,
+                ref instance,
+                ref backup_id,
+                pinned,
+            } => match svc.client_of(node, false) {
+                Ok(client) => match client.pin_backup(instance, backup_id, pinned, None).await {
+                    Ok(record) => {
+                        let _ = tx.send(UiMsg::BackupPinned(Ok(record)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupPinned(Err(format!("pin backup: {e}"))));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupPinned(Err(format!("pin backup: {e}"))));
+                }
+            },
+            Cmd::DeleteBackup {
+                ref node,
+                ref instance,
+                ref backup_id,
+                force,
+            } => match svc.client_of(node, false) {
+                Ok(client) => match client.delete_backup(instance, backup_id, force).await {
+                    Ok(()) => {
+                        let _ = tx.send(UiMsg::BackupDeleted(Ok(backup_id.clone())));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupDeleted(Err(format!("delete backup: {e}"))));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupDeleted(Err(format!("delete backup: {e}"))));
+                }
+            },
+            Cmd::RestoreBackup {
+                ref node,
+                ref instance,
+                ref backup_id,
+                skip_safety_snapshot,
+                restart_after,
+            } => match svc.client_of(node, false) {
+                Ok(client) => {
+                    let req = RestoreBackupRequest {
+                        scope: "full".to_string(),
+                        target_paths: None,
+                        skip_safety_snapshot,
+                        restart_after,
+                    };
+                    match client.restore_backup(instance, backup_id, &req).await {
+                        Ok(progress) => {
+                            let _ = tx.send(UiMsg::BackupRestoreStarted(Ok(progress)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiMsg::BackupRestoreStarted(Err(format!(
+                                "restore backup: {e}"
+                            ))));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupRestoreStarted(Err(format!(
+                        "restore backup: {e}"
+                    ))));
+                }
+            },
+            Cmd::PruneBackups {
+                ref node,
+                ref instance,
+                dry_run,
+            } => match svc.client_of(node, false) {
+                Ok(client) => match client.prune_backups(instance, dry_run).await {
+                    Ok(report) => {
+                        let _ = tx.send(UiMsg::BackupsPruned(Ok(report)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupsPruned(Err(format!("prune backups: {e}"))));
+                    }
+                },
+                Err(e) => {
+                    let _ = tx.send(UiMsg::BackupsPruned(Err(format!("prune backups: {e}"))));
+                }
+            },
+            Cmd::GetBackupDownloadUrl(ref node, ref instance, ref backup_id) => {
+                match svc.client_of(node, false) {
+                    Ok(client) => {
+                        let url = format!(
+                            "{}/api/v1/instances/{instance}/backups/{backup_id}/download",
+                            client.base()
+                        );
+                        let _ = tx.send(UiMsg::BackupDownloadUrl(Ok(url)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiMsg::BackupDownloadUrl(Err(format!(
+                            "download url: {e}"
+                        ))));
+                    }
+                }
+            }
         }
         // Reflect the new state immediately instead of waiting for the tick.
         let refresh = matches!(
@@ -686,5 +1111,41 @@ mod tests {
     fn ignores_non_log_and_garbage_messages() {
         assert!(parse_ws_text(r#"{"type":"snapshot","snapshot":{}}"#).is_empty());
         assert!(parse_ws_text("not json").is_empty());
+    }
+
+    #[test]
+    fn parses_backup_progress_and_completed_events() {
+        let prog = r#"{"type":"backup_progress","job_id":"j1","instance_id":"s1","status":"archiving","bytes_processed":512,"bytes_total_est":1024,"files_processed":3,"files_total_est":10,"started_at":"2026-12-04T15:00:00Z"}"#;
+        match parse_event_ws_text(prog) {
+            Some(EventWsPayload::BackupProgress(p)) => {
+                assert_eq!(p.job_id, "j1");
+                assert_eq!(p.instance_id, "s1");
+                assert_eq!(p.status, "archiving");
+                assert_eq!(p.bytes_processed, 512);
+                assert_eq!(p.bytes_total_est, 1024);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let done = r#"{"type":"backup_completed","instance_id":"s1","job_id":"j1","backup_id":"b1","success":true,"error":null}"#;
+        match parse_event_ws_text(done) {
+            Some(EventWsPayload::BackupCompleted {
+                instance_id,
+                job_id,
+                backup_id,
+                success,
+                error,
+            }) => {
+                assert_eq!(instance_id, "s1");
+                assert_eq!(job_id, "j1");
+                assert_eq!(backup_id.as_deref(), Some("b1"));
+                assert!(success);
+                assert!(error.is_none());
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        assert!(parse_event_ws_text(r#"{"type":"log","instance_id":"s1"}"#).is_none());
+        assert!(parse_event_ws_text("garbage").is_none());
     }
 }

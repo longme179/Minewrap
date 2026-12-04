@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::backup::BackupProgress;
 use crate::logs::LogLine;
 
 /// Wildcard topic: receives every topic (events WS).
@@ -37,6 +38,16 @@ pub struct LogLineEvent {
     pub line: LogLine,
 }
 
+/// Backup completion event emitted when a backup or restore finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackupCompletedEvent {
+    pub instance_id: String,
+    pub job_id: String,
+    pub backup_id: Option<String>,
+    pub success: bool,
+    pub error: Option<String>,
+}
+
 /// All bus payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -44,6 +55,8 @@ pub enum Event {
     StateChange(StateChange),
     RestartLoop(RestartLoopEvent),
     LogLine(LogLineEvent),
+    BackupProgress(BackupProgress),
+    BackupCompleted(BackupCompletedEvent),
 }
 
 impl Event {
@@ -52,6 +65,8 @@ impl Event {
             Event::StateChange(e) => &e.instance_id,
             Event::RestartLoop(e) => &e.instance_id,
             Event::LogLine(e) => &e.instance_id,
+            Event::BackupProgress(e) => &e.instance_id,
+            Event::BackupCompleted(e) => &e.instance_id,
         }
     }
 }
@@ -96,18 +111,24 @@ impl EventBus {
 
     pub fn publish(&self, event: &Event) {
         let topic = event.topic().to_string();
-        let wildcards = self
-            .wildcard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let targets = self
-            .topics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&topic)
-            .cloned()
-            .unwrap_or_default();
+        let wildcards = {
+            let mut list = self.wildcard.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|tx| !tx.is_closed());
+            list.clone()
+        };
+        let targets = {
+            let mut map = self.topics.lock().unwrap_or_else(|e| e.into_inner());
+            let cloned = if let Some(list) = map.get_mut(&topic) {
+                list.retain(|tx| !tx.is_closed());
+                list.clone()
+            } else {
+                Vec::new()
+            };
+            if map.get(&topic).is_some_and(Vec::is_empty) {
+                map.remove(&topic);
+            }
+            cloned
+        };
         for tx in targets.into_iter().chain(wildcards) {
             Self::deliver(&tx, event.clone());
         }
@@ -213,5 +234,17 @@ mod tests {
         // in practice with try_send the first 256 fill, the rest are dropped
         // — consumers detect the missing seq values.
         let _ = (delivered, &q);
+    }
+
+    #[test]
+    fn publish_prunes_closed_subscribers() {
+        let bus = EventBus::new();
+        let sub_topic = bus.subscribe("srv");
+        let sub_wild = bus.subscribe(WILDCARD);
+        drop(sub_topic);
+        drop(sub_wild);
+        bus.publish(&state_change("srv"));
+        assert!(bus.topics.lock().unwrap().is_empty());
+        assert!(bus.wildcard.lock().unwrap().is_empty());
     }
 }

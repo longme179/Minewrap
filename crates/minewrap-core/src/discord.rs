@@ -13,7 +13,8 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::json;
 
-use crate::config::DiscordConfig;
+use crate::backup::{BackupRecord, BackupTrigger};
+use crate::config::{BackupMode, DiscordConfig};
 use crate::logs::LogLine;
 use crate::poller::InstanceSnapshot;
 
@@ -80,8 +81,25 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Truncate `s` in-place to at most `max_bytes` bytes without splitting a UTF-8 code point.
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
 /// Redact an IP in its common Minecraft login form `[/1.2.3.4:5678]` and bare IPs.
 pub fn redact_line(line: &str) -> String {
+    redact_line_with(line, &[])
+}
+
+/// Redact IPs and any user-configured regexes from a log line.
+pub fn redact_line_with(line: &str, extra_regexes: &[regex::Regex]) -> String {
     let mut s = strip_ansi(line);
     // login form: [/192.168.1.1:56789]
     let mut out = String::new();
@@ -114,8 +132,11 @@ pub fn redact_line(line: &str) -> String {
             }
         }
     }
+    for re in extra_regexes {
+        cleaned = re.replace_all(&cleaned, "[redacted]").into_owned();
+    }
     if cleaned.len() > LINE_TRUNCATE {
-        cleaned.truncate(LINE_TRUNCATE - 1);
+        truncate_utf8(&mut cleaned, LINE_TRUNCATE - 1);
         cleaned.push('…');
     }
     cleaned
@@ -166,6 +187,16 @@ pub fn build_status_embed(
     lines: &[LogLine],
     max_log_chars: usize,
 ) -> serde_json::Value {
+    build_status_embed_with_redactions(snapshot, lines, max_log_chars, &[])
+}
+
+/// Build a status embed applying `redact_regexes` in addition to built-in redactions.
+pub fn build_status_embed_with_redactions(
+    snapshot: &InstanceSnapshot,
+    lines: &[LogLine],
+    max_log_chars: usize,
+    extra_regexes: &[regex::Regex],
+) -> serde_json::Value {
     let probe = &snapshot.probe;
     let mut fields: Vec<serde_json::Value> = Vec::new();
     if let Some(version) = &probe.version {
@@ -187,7 +218,7 @@ pub fn build_status_embed(
     fields.push(json!({"name":"Uptime","value": humanize_uptime(snapshot.process.uptime_seconds), "inline":true}));
     fields.push(json!({"name":"Last updated","value": format!("<t:{}:R>", snapshot.updated_at.timestamp()), "inline":true}));
 
-    let log_block = log_block(lines, max_log_chars);
+    let log_block = log_block_with(lines, max_log_chars, extra_regexes);
     let mut embed = serde_json::json!({
         "title": format!("{} — {}", snapshot.name, snapshot.combined_state).chars().take(TITLE_LIMIT).collect::<String>(),
         "color": STATE_COLORS.iter().find(|(k, _)| *k == snapshot.combined_state).map(|(_, c)| *c).unwrap_or(0x95A5A6),
@@ -202,16 +233,28 @@ pub fn build_status_embed(
 }
 
 /// Clip the log block to a char budget, dropping oldest lines first (v1).
+#[allow(dead_code)]
 fn log_block(lines: &[LogLine], max_chars: usize) -> String {
+    log_block_with(lines, max_chars, &[])
+}
+
+fn log_block_with(
+    lines: &[LogLine],
+    max_chars: usize,
+    extra_regexes: &[regex::Regex],
+) -> String {
     let budget = max_chars.min(DESCRIPTION_LIMIT);
-    let cleaned: Vec<String> = lines.iter().map(|l| redact_line(&l.line)).collect();
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| redact_line_with(&l.line, extra_regexes))
+        .collect();
     let mut suffix: Vec<String> = cleaned;
     while suffix.len() > 1 && suffix.join("\n").len() > budget {
         suffix.remove(0);
     }
     let mut joined = suffix.join("\n");
     if joined.len() > budget {
-        joined.truncate(budget);
+        truncate_utf8(&mut joined, budget);
     }
     joined
 }
@@ -228,6 +271,70 @@ pub fn build_state_change_embed(
         "description": format!("State changed: **{} → {}** ({})", old_state, new_state, reason).chars().take(DESCRIPTION_LIMIT).collect::<String>(),
         "color": STATE_COLORS.iter().find(|(k, _)| *k == new_state).map(|(_, c)| *c).unwrap_or(0x95A5A6),
         "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Embed posted when a backup starts.
+pub fn build_backup_started_embed(
+    instance_name: &str,
+    mode: BackupMode,
+    trigger: BackupTrigger,
+) -> serde_json::Value {
+    serde_json::json!({
+        "title": format!("{instance_name}: Backup started").chars().take(TITLE_LIMIT).collect::<String>(),
+        "description": format!("Mode: **{mode:?}** · Trigger: **{trigger:?}**").chars().take(DESCRIPTION_LIMIT).collect::<String>(),
+        "color": 0xFEE75C,
+        "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "footer": {"text": "minewrap"},
+    })
+}
+
+/// Embed posted when a backup completes successfully.
+pub fn build_backup_completed_embed(
+    instance_name: &str,
+    record: &BackupRecord,
+) -> serde_json::Value {
+    let mut fields = vec![
+        json!({"name": "Backup ID", "value": record.id.chars().take(FIELD_LIMIT).collect::<String>(), "inline": true}),
+        json!({"name": "Size", "value": format_bytes(record.size_bytes), "inline": true}),
+        json!({"name": "Files", "value": record.file_count.to_string(), "inline": true}),
+        json!({"name": "Duration", "value": format!("{:.1}s", record.duration_ms as f64 / 1000.0), "inline": true}),
+    ];
+    if let Some(tag) = &record.tag {
+        fields.push(json!({"name": "Tag", "value": tag.chars().take(FIELD_LIMIT).collect::<String>(), "inline": true}));
+    }
+    serde_json::json!({
+        "title": format!("{instance_name}: Backup completed").chars().take(TITLE_LIMIT).collect::<String>(),
+        "fields": fields,
+        "color": 0x57F287,
+        "timestamp": record.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "footer": {"text": "minewrap"},
+    })
+}
+
+/// Embed posted when a backup fails.
+pub fn build_backup_failed_embed(instance_name: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": format!("{instance_name}: Backup failed").chars().take(TITLE_LIMIT).collect::<String>(),
+        "description": format!("Error: {error}").chars().take(DESCRIPTION_LIMIT).collect::<String>(),
+        "color": 0xED4245,
+        "timestamp": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "footer": {"text": "minewrap"},
     })
 }
 
@@ -253,11 +360,19 @@ pub fn save_message_id(
     let path = state_path(state_dir, instance_id);
     let data = serde_json::json!({"message_id": message_id});
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data.to_string()).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
+    let _ = std::fs::remove_file(&tmp);
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(data.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
     }
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     Ok(())
@@ -361,7 +476,18 @@ impl Notifier {
         snapshot: &InstanceSnapshot,
         lines: &[LogLine],
     ) -> Result<(), String> {
-        let embed = build_status_embed(snapshot, lines, self.config.max_log_chars);
+        let extra_regexes: Vec<regex::Regex> = self
+            .config
+            .redact_regexes
+            .iter()
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .collect();
+        let embed = build_status_embed_with_redactions(
+            snapshot,
+            lines,
+            self.config.max_log_chars,
+            &extra_regexes,
+        );
         if self.config.mode == "edit-in-place" {
             if let Some(msg_id) = self.message_id() {
                 let (status, _) = self
@@ -553,5 +679,17 @@ mod tests {
         save_message_id(&dir, "test", "msg-1").unwrap();
         assert_eq!(load_message_id(&dir, "test"), Some("msg-1".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_truncation_and_custom_redact_regex_are_safe() {
+        let emoji_line = "🦀".repeat(80);
+        let out = redact_line(&emoji_line);
+        assert!(out.ends_with('…'));
+        assert!(out.len() <= LINE_TRUNCATE + 3);
+
+        let re = vec![regex::Regex::new(r"secret=[A-Za-z0-9]+").unwrap()];
+        let masked = redact_line_with("token secret=abc123 logged", &re);
+        assert_eq!(masked, "token [redacted] logged");
     }
 }

@@ -1,0 +1,217 @@
+// Discord Notifications configuration view.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { M3Button, ErrorText } from "../components/m3_buttons.slint";
+import { M3TextField, M3TextArea, M3Switch, M3Checkbox, M3Select } from "../components/m3_inputs.slint";
+import { TonalCard } from "../components/m3_cards.slint";
+
+export component NotificationsView inherits ScrollView {
+    in-out property <bool> notif-enabled: false;
+    in-out property <string> notif-mode: "edit-in-place";
+    in-out property <string> notif-interval: "600";
+    in-out property <string> notif-first-push: "10";
+    in-out property <string> notif-log-lines: "15";
+    in-out property <string> notif-max-log-chars: "1500";
+    in-out property <bool> notif-state-change-posts: true;
+    in-out property <string> notif-state-change-debounce: "30";
+    in-out property <string> notif-redact: "";
+    in property <bool> notif-webhook-set: false;
+    in-out property <string> notif-webhook: "";
+    in property <string> notif-result: "";
+    in property <bool> notif-result-ok: false;
+    in property <bool> notif-saving: false;
+    in property <bool> notif-sending: false;
+    in property <bool> notif-loaded: false;
+    in property <string> notif-load-error: "";
+    in property <string> notif-error: "";
+    in property <bool> notif-dirty: false;
+    in property <string> notif-status: "";
+
+    callback touched();
+    callback save();
+    callback revert();
+    callback send-test();
+
+    VerticalLayout {
+        spacing: Theme.space-12;
+        padding-right: Theme.space-12;
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            Text {
+                text: "Discord Notifications";
+                color: Theme.on-surface;
+                font-size: Theme.headline-sm;
+                font-weight: 600;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.notif-load-error != "": ErrorText { content: root.notif-load-error; }
+        }
+
+        if !root.notif-loaded && root.notif-load-error == "": Text {
+            text: "Loading…";
+            color: Theme.on-surface-variant;
+            font-size: Theme.body-md;
+        }
+
+        if root.notif-loaded: VerticalLayout {
+            spacing: Theme.space-12;
+
+            TonalCard {
+                VerticalLayout {
+                    spacing: Theme.space-10;
+                    padding: Theme.space-16;
+                    Text { text: "Notifier"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+
+                    M3Switch {
+                        checked <=> root.notif-enabled;
+                        text: "Enabled";
+                        toggled => { root.touched(); }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Mode"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3Select {
+                            model: ["edit-in-place", "new-message"];
+                            current-value <=> root.notif-mode;
+                            selected => { root.touched(); }
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Interval (seconds)"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.notif-interval;
+                            placeholder-text: "600";
+                            width: 130px;
+                            edited => { root.touched(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "First push delay (s)"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.notif-first-push;
+                            placeholder-text: "10";
+                            width: 130px;
+                            edited => { root.touched(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Log lines per message"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.notif-log-lines;
+                            placeholder-text: "15";
+                            width: 130px;
+                            edited => { root.touched(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "Max log chars"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.notif-max-log-chars;
+                            placeholder-text: "1500";
+                            width: 130px;
+                            edited => { root.touched(); }
+                        }
+                    }
+
+                    M3Checkbox {
+                        checked <=> root.notif-state-change-posts;
+                        text: "State-change posts";
+                        toggled => { root.touched(); }
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        Text { text: "State-change debounce (s)"; width: 160px; color: Theme.on-surface-variant; font-size: Theme.body-md; vertical-alignment: center; }
+                        M3TextField {
+                            text <=> root.notif-state-change-debounce;
+                            placeholder-text: "30";
+                            width: 130px;
+                            edited => { root.touched(); }
+                        }
+                    }
+
+                    Text { text: "Redact regexes (one per line)"; color: Theme.on-surface-variant; font-size: Theme.body-md; }
+                    M3TextArea {
+                        text <=> root.notif-redact;
+                        height: 90px;
+                        edited => { root.touched(); }
+                    }
+                }
+            }
+
+            TonalCard {
+                VerticalLayout {
+                    spacing: Theme.space-8;
+                    padding: Theme.space-16;
+                    Text { text: "Webhook"; color: Theme.primary; font-size: Theme.title-md; font-weight: 600; }
+                    Text {
+                        text: root.notif-webhook-set ? "A webhook URL is stored." : "No webhook stored.";
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.body-md;
+                    }
+                    M3TextField {
+                        text <=> root.notif-webhook;
+                        placeholder-text: "https://discord.com/api/webhooks/…";
+                        font-family: "Noto Sans Mono";
+                        edited => { root.touched(); }
+                    }
+                    Text {
+                        text: "The URL is never shown again, never logged, and never sent to the webview.";
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.label-sm;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-8;
+            M3Button {
+                label: "Save";
+                variant: "filled";
+                enabled: root.notif-dirty && !root.notif-saving && root.notif-loaded;
+                clicked => { root.save(); }
+            }
+            M3Button {
+                label: "Revert";
+                variant: "outlined";
+                enabled: root.notif-dirty && !root.notif-saving && root.notif-loaded;
+                clicked => { root.revert(); }
+            }
+            M3Button {
+                label: root.notif-sending ? "Sending…" : "Send test";
+                variant: "tonal";
+                enabled: !root.notif-sending && root.notif-loaded;
+                clicked => { root.send-test(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.notif-result;
+                color: root.notif-result-ok ? Theme.status-online : Theme.error;
+                font-size: Theme.body-md;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.notif-error != "": ErrorText { content: root.notif-error; }
+
+        if root.notif-status != "": Text {
+            text: root.notif-status;
+            color: Theme.on-surface-variant;
+            font-size: Theme.body-md;
+        }
+    }
+}

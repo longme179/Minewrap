@@ -315,6 +315,135 @@ pub fn load_local_settings(path: &str) -> Result<LocalSettings, String> {
     Ok(settings)
 }
 
+// --- Server Backup DTOs ---
+
+/// SHA-256 entry for a mod or plugin jar in a backup manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModHashDto {
+    pub filename: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Per-remote upload outcome recorded in `BackupRecordDto`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteUploadStatusDto {
+    pub target_name: String,
+    pub status: String,
+    #[serde(default)]
+    pub remote_path: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub uploaded_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Backup metadata record DTO.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRecordDto {
+    pub id: String,
+    pub instance_id: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub trigger: String,
+    pub mode: String,
+    pub engine: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    pub archive_filename: String,
+    pub size_bytes: u64,
+    pub source_bytes: u64,
+    pub file_count: u64,
+    pub sha256: String,
+    pub verified: bool,
+    #[serde(default)]
+    pub world_names: Vec<String>,
+    #[serde(default)]
+    pub mod_hashes: Vec<ModHashDto>,
+    #[serde(default)]
+    pub remote_uploads: Vec<RemoteUploadStatusDto>,
+    pub duration_ms: u64,
+}
+
+/// Sidecar manifest DTO (`GET /api/v1/instances/{id}/backups/{backup_id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifestDto {
+    #[serde(default)]
+    pub schema_version: u32,
+    pub record: BackupRecordDto,
+}
+
+/// Active backup or restore job progress DTO.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupProgressDto {
+    pub job_id: String,
+    pub instance_id: String,
+    pub status: String,
+    pub bytes_processed: u64,
+    pub bytes_total_est: u64,
+    pub files_processed: u64,
+    pub files_total_est: u64,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `GET /api/v1/instances/{id}/backups` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupListResponse {
+    #[serde(default)]
+    pub records: Vec<BackupRecordDto>,
+    #[serde(default)]
+    pub active_job: Option<BackupProgressDto>,
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+/// `POST /api/v1/instances/{id}/backups` request body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TriggerBackupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+}
+
+/// `PATCH /api/v1/instances/{id}/backups/{backup_id}` request body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchBackupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+/// `POST /api/v1/instances/{id}/backups/{backup_id}/restore` request body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreBackupRequest {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub skip_safety_snapshot: bool,
+    #[serde(default)]
+    pub restart_after: bool,
+}
+
+/// `POST /api/v1/instances/{id}/backups/prune` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneReportDto {
+    #[serde(default)]
+    pub evicted_ids: Vec<String>,
+    pub reclaimed_bytes: u64,
+    pub total_bytes_after: u64,
+    pub dry_run: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

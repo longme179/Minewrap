@@ -1,0 +1,224 @@
+// Material 3 Expressive buttons, ConnectedGroup, ExpressiveFab, and ErrorText.
+
+import { Theme } from "../theme.slint";
+import { IconPlay, IconStop, IconRestart } from "icons.slint";
+
+export component ErrorText inherits Text {
+    in property <string> content: "";
+    text: root.content;
+    color: Theme.error;
+    font-size: Theme.body-md;
+    wrap: word-wrap;
+}
+
+export component M3Button inherits Rectangle {
+    in property <string> label: "";
+    // "filled" | "tonal" | "outlined" | "text" | "danger"
+    in property <string> variant: "outlined";
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked;
+
+    height: root.compact ? 28px : 34px;
+    width: max(root.compact ? 72px : 88px, lbl.preferred-width + (root.compact ? Theme.space-20 : Theme.space-24));
+    border-radius: root.compact ? Theme.shape-sm : Theme.shape-full;
+    border-width: root.variant == "outlined" ? Theme.hairline : 0px;
+    border-color: !root.enabled ? Theme.outline-variant
+        : (root.active ? Theme.primary : Theme.outline);
+
+    background: !root.enabled
+        ? (root.variant == "text" ? transparent : Theme.surface-container)
+        : root.variant == "filled" ? Theme.primary
+        : root.variant == "tonal" ? (root.active ? Theme.primary-container : Theme.secondary-container)
+        : root.variant == "danger" ? Theme.error-container
+        : root.variant == "text" ? transparent
+        : (root.active ? Theme.primary-container : Theme.surface-container-low);
+
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+    // M3 state layer
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: root.variant == "filled" ? Theme.on-primary
+            : root.variant == "danger" ? Theme.on-error-container
+            : Theme.on-surface;
+        opacity: !root.enabled ? 0.0
+            : ta.pressed ? 0.12
+            : ta.has-hover ? 0.08 : 0.0;
+        animate opacity { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    lbl := Text {
+        text: root.label;
+        color: !root.enabled ? Theme.outline
+            : root.variant == "filled" ? Theme.on-primary
+            : root.variant == "tonal" ? (root.active ? Theme.on-primary-container : Theme.on-secondary-container)
+            : root.variant == "danger" ? Theme.on-error-container
+            : (root.active ? Theme.primary : Theme.on-surface);
+        font-size: Theme.label-lg;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ConnectedSegment inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> enabled: true;
+    in property <color> fill-color: Theme.primary;
+    in property <color> text-color: Theme.on-primary;
+    in property <length> r-tl: Theme.shape-xs;
+    in property <length> r-bl: Theme.shape-xs;
+    in property <length> r-tr: Theme.shape-xs;
+    in property <length> r-br: Theme.shape-xs;
+    callback clicked;
+
+    height: 36px;
+    width: max(84px, content.preferred-width + Theme.space-24);
+    border-top-left-radius: root.r-tl;
+    border-bottom-left-radius: root.r-bl;
+    border-top-right-radius: root.r-tr;
+    border-bottom-right-radius: root.r-br;
+    background: root.enabled ? root.fill-color : Theme.surface-container;
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+    Rectangle {
+        border-top-left-radius: parent.border-top-left-radius;
+        border-bottom-left-radius: parent.border-bottom-left-radius;
+        border-top-right-radius: parent.border-top-right-radius;
+        border-bottom-right-radius: parent.border-bottom-right-radius;
+        background: root.text-color;
+        opacity: !root.enabled ? 0.0 : (ta.pressed ? 0.14 : (ta.has-hover ? 0.08 : 0.0));
+        animate opacity { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    content := HorizontalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        spacing: Theme.space-6;
+        alignment: center;
+        @children
+        Text {
+            text: root.label;
+            color: root.enabled ? root.text-color : Theme.outline;
+            font-size: Theme.label-lg;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+/// M3 Expressive Connected Button Group for Start | Stop | Restart.
+export component ConnectedGroup inherits HorizontalLayout {
+    in property <bool> can-start: false;
+    in property <bool> can-stop: false;
+    in property <bool> can-restart: false;
+    callback start-clicked;
+    callback stop-clicked;
+    callback restart-clicked;
+
+    spacing: 2px;
+
+    ConnectedSegment {
+        label: "Start";
+        enabled: root.can-start;
+        fill-color: Theme.primary;
+        text-color: Theme.on-primary;
+        r-tl: Theme.shape-lg;
+        r-bl: Theme.shape-lg;
+        r-tr: Theme.shape-xs;
+        r-br: Theme.shape-xs;
+        clicked => { root.start-clicked(); }
+        IconPlay {
+            size: 14px;
+            icon-color: root.can-start ? Theme.on-primary : Theme.outline;
+        }
+    }
+
+    ConnectedSegment {
+        label: "Stop";
+        enabled: root.can-stop;
+        fill-color: Theme.error-container;
+        text-color: Theme.on-error-container;
+        r-tl: Theme.shape-xs;
+        r-bl: Theme.shape-xs;
+        r-tr: Theme.shape-xs;
+        r-br: Theme.shape-xs;
+        clicked => { root.stop-clicked(); }
+        IconStop {
+            size: 14px;
+            icon-color: root.can-stop ? Theme.on-error-container : Theme.outline;
+        }
+    }
+
+    ConnectedSegment {
+        label: "Restart";
+        enabled: root.can-restart;
+        fill-color: Theme.secondary-container;
+        text-color: Theme.on-secondary-container;
+        r-tl: Theme.shape-xs;
+        r-bl: Theme.shape-xs;
+        r-tr: Theme.shape-lg;
+        r-br: Theme.shape-lg;
+        clicked => { root.restart-clicked(); }
+        IconRestart {
+            size: 14px;
+            icon-color: root.can-restart ? Theme.on-secondary-container : Theme.outline;
+        }
+    }
+}
+
+/// M3 Expressive Floating Action Button (rounded-square shape-lg).
+export component ExpressiveFab inherits Rectangle {
+    in property <string> label: "";
+    callback clicked;
+
+    height: 40px;
+    width: lbl.preferred-width + Theme.space-24;
+    border-radius: Theme.shape-lg;
+    background: Theme.primary-container;
+    border-width: Theme.hairline;
+    border-color: Theme.primary;
+
+    animate background { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: Theme.on-primary-container;
+        opacity: ta.pressed ? 0.14 : (ta.has-hover ? 0.08 : 0.0);
+        animate opacity { duration: Theme.anim-fast; easing: cubic-bezier(0.4, 0.0, 0.2, 1.0); }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    lbl := Text {
+        text: root.label;
+        color: Theme.on-primary-container;
+        font-size: Theme.label-lg;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

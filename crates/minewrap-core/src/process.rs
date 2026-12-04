@@ -228,21 +228,36 @@ pub enum Control {
 /// Spawn the standalone line reader (used after `spawn_server`).
 /// Lives outside the impl because `tokio::spawn` needs a 'static future.
 pub fn spawn_reader(
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
     buffer: Arc<Mutex<LogBuffer>>,
     bus: Arc<EventBus>,
     instance_id: String,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_reader_with_log(rx, buffer, bus, instance_id, None)
+}
+
+fn spawn_reader_with_log(
+    mut rx: mpsc::Receiver<String>,
+    buffer: Arc<Mutex<LogBuffer>>,
+    bus: Arc<EventBus>,
+    instance_id: String,
+    log_file: Option<Arc<Mutex<RotatingFile>>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             let text = truncate_line(&line, MAX_LINE_BYTES);
+            let cleaned = text.trim_end_matches(['\r', '\n']);
+            if let Some(lf) = &log_file {
+                let mut f = lf.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = f.write(cleaned);
+            }
             let ts = Utc::now();
             let stored = {
                 let mut b = match buffer.lock() {
                     Ok(b) => b,
                     Err(p) => p.into_inner(),
                 };
-                b.append(text.trim_end_matches(['\r', '\n']).to_string(), ts)
+                b.append(cleaned.to_string(), ts)
             };
             bus.publish(&Event::LogLine(crate::events::LogLineEvent {
                 instance_id: instance_id.clone(),
@@ -266,8 +281,7 @@ pub struct ProcessManager {
     bus: Arc<EventBus>,
     done: DoneMatcher,
     buffer: Arc<Mutex<LogBuffer>>,
-    #[allow(dead_code)]
-    log_file: Option<Mutex<RotatingFile>>,
+    log_file: Option<Arc<Mutex<RotatingFile>>>,
 
     ctrl_tx: mpsc::Sender<Control>,
     ctrl_rx: mpsc::Receiver<Control>,
@@ -301,7 +315,7 @@ impl ProcessManager {
             bus,
             done,
             buffer,
-            log_file,
+            log_file: log_file.map(Arc::new),
             ctrl_tx: tx,
             ctrl_rx: rx,
             state: ProcessState::Offline,
@@ -413,6 +427,7 @@ impl ProcessManager {
     /// Run the state machine until shutdown (takes `self`).
     async fn run(mut self) {
         let mut startup_deadline: Option<tokio::time::Instant> = None;
+        let mut restart_at: Option<tokio::time::Instant> = None;
         let mut reader: Option<tokio::task::JoinHandle<()>> = None;
         let mut rx = std::mem::replace(
             &mut self.ctrl_rx,
@@ -432,38 +447,17 @@ impl ProcessManager {
                             if !matches!(self.state, ProcessState::Offline | ProcessState::Crashed) {
                                 continue;
                             }
+                            restart_at = None;
                             self.crash_count = 0;
                             self.restart_count = 0;
-                            match spawn_server(&self.config).await {
-                                Ok((child, rx)) => {
-                                    self.child = Some(child);
-                                    self.transition(ProcessState::Starting, "start_requested");
-                                    self.started_at = Some(Utc::now());
-                                    startup_deadline = Some(tokio::time::Instant::now() + Duration::from_secs_f64(self.defaults.startup_timeout));
-                                    reader = Some(spawn_reader(
-                                        rx,
-                                        self.buffer.clone(),
-                                        self.bus.clone(),
-                                        self.config.id.clone(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    // GapF (found v1.9.3): a failed spawn from
-                                    // `Offline` has no valid transition to
-                                    // `Crashed` (the table only allows
-                                    // Offline -> Starting), so the old
-                                    // `transition()` assert panicked the
-                                    // owner task and left the instance deaf
-                                    // while the daemon lived on. Stay in the
-                                    // current state and publish a same-state
-                                    // change so subscribers (state keeper,
-                                    // Discord service) can record the
-                                    // reason; the owner task stays alive.
-                                    self.publish_spawn_failed(&e);
-                                }
+                            if let Err(e) = self.spawn_and_enter_starting(&mut reader, &mut startup_deadline).await {
+                                // GapF: stay in current state and publish same-state
+                                // change so subscribers can record the reason; owner stays alive.
+                                self.publish_spawn_failed(&e);
                             }
                         }
                         Control::Stop => {
+                            restart_at = None;
                             if self.state == ProcessState::Offline {
                                 continue;
                             }
@@ -508,11 +502,26 @@ impl ProcessManager {
                         }
                     }
                 }
+                _ = async {
+                    if let Some(at) = restart_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if restart_at.is_some() => {
+                    restart_at = None;
+                    if self.state == ProcessState::Crashed {
+                        self.restart_count += 1;
+                        if let Err(e) = self.spawn_and_enter_starting(&mut reader, &mut startup_deadline).await {
+                            // Restart attempt failed: stay `Crashed`, surface the
+                            // reason (GapF — never panic the owner task).
+                            self.publish_spawn_failed(&e);
+                        }
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_millis(10)), if has_child => {
                     // done-line check while starting
                     if self.state == ProcessState::Starting {
                         let hit = {
-                            let buf = self.buffer.lock().unwrap();
+                            let buf = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
                             buf.tail(5).iter().any(|l| self.done.search(&l.line))
                         };
                         if hit {
@@ -562,14 +571,16 @@ impl ProcessManager {
                             ProcessState::Starting => {
                                 let reason = with_tail("crash_during_start");
                                 self.transition(ProcessState::Crashed, &reason);
-                                self.handle_crash(&mut reader).await;
+                                restart_at = self.schedule_crash_restart();
                             }
                             ProcessState::Online => {
                                 let reason = with_tail("crashed");
                                 self.transition(ProcessState::Crashed, &reason);
-                                self.handle_crash(&mut reader).await;
+                                restart_at = self.schedule_crash_restart();
                             }
-                            ProcessState::Crashed => self.handle_crash(&mut reader).await,
+                            ProcessState::Crashed => {
+                                restart_at = self.schedule_crash_restart();
+                            }
                             ProcessState::Offline => {}
                         }
                         continue;
@@ -619,7 +630,7 @@ impl ProcessManager {
                             }
                             self.stopped_at = Some(Utc::now());
                             startup_deadline = None;
-                            self.handle_crash(&mut reader).await;
+                            restart_at = self.schedule_crash_restart();
                         }
                     }
                 }
@@ -641,55 +652,46 @@ impl ProcessManager {
         }));
     }
 
-    #[allow(dead_code)]
-    async fn do_spawn(&mut self) -> Result<mpsc::Receiver<String>, String> {
-        match spawn_server(&self.config).await {
-            Ok((child, rx)) => {
-                self.child = Some(child);
-                self.transition(ProcessState::Starting, "start_requested");
-                self.started_at = Some(Utc::now());
-                self.exit_code = None;
-                self.stopped_at = None;
-                self.requested_stop = false;
-                self.forced_stop = false;
-                Ok(rx)
-            }
-            Err(e) => Err(e),
-        }
+    async fn spawn_and_enter_starting(
+        &mut self,
+        reader: &mut Option<tokio::task::JoinHandle<()>>,
+        startup_deadline: &mut Option<tokio::time::Instant>,
+    ) -> Result<(), String> {
+        let (child, rx) = spawn_server(&self.config).await?;
+        self.child = Some(child);
+        self.transition(ProcessState::Starting, "start_requested");
+        self.started_at = Some(Utc::now());
+        self.exit_code = None;
+        self.stopped_at = None;
+        self.requested_stop = false;
+        self.forced_stop = false;
+        *startup_deadline = Some(
+            tokio::time::Instant::now() + Duration::from_secs_f64(self.defaults.startup_timeout),
+        );
+        *reader = Some(spawn_reader_with_log(
+            rx,
+            self.buffer.clone(),
+            self.bus.clone(),
+            self.config.id.clone(),
+            self.log_file.clone(),
+        ));
+        Ok(())
     }
 
-    async fn handle_crash(&mut self, reader: &mut Option<tokio::task::JoinHandle<()>>) {
+    fn schedule_crash_restart(&mut self) -> Option<tokio::time::Instant> {
         self.crash_count += 1;
         let policy = &self.config.restart;
         if policy.policy == "on-crash" && self.crash_count <= policy.max_retries {
             let delay = (policy.backoff_base_seconds
                 * 2f64.powi(self.crash_count.saturating_sub(1) as i32))
             .min(policy.backoff_max_seconds);
-            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-            if self.state == ProcessState::Crashed {
-                self.restart_count += 1;
-                match spawn_server(&self.config).await {
-                    Ok((child, rx)) => {
-                        self.child = Some(child);
-                        self.transition(ProcessState::Starting, "start_requested");
-                        self.started_at = Some(Utc::now());
-                        *reader = Some(spawn_reader(
-                            rx,
-                            self.buffer.clone(),
-                            self.bus.clone(),
-                            self.config.id.clone(),
-                        ));
-                    }
-                    // Restart attempt failed: stay `Crashed`, surface the
-                    // reason (GapF — never panic the owner task).
-                    Err(e) => self.publish_spawn_failed(&e),
-                }
-            }
+            Some(tokio::time::Instant::now() + Duration::from_secs_f64(delay))
         } else {
             self.bus.publish(&Event::RestartLoop(RestartLoopEvent {
                 instance_id: self.config.id.clone(),
                 crash_count: self.crash_count,
             }));
+            None
         }
     }
 }
@@ -733,6 +735,7 @@ mod tests {
             restart: crate::config::RestartConfig::default(),
             rcon: None,
             discord: crate::config::DiscordConfig::default(),
+            backup: crate::config::BackupConfig::default(),
         }
     }
 
@@ -814,6 +817,7 @@ mod tests {
             restart: crate::config::RestartConfig::default(),
             rcon: None,
             discord: crate::config::DiscordConfig::default(),
+            backup: crate::config::BackupConfig::default(),
         };
         let mgr = ProcessManager::new(
             cfg,

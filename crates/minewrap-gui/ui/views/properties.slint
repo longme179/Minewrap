@@ -1,0 +1,81 @@
+// Raw server.properties editor view.
+
+import { Theme } from "../theme.slint";
+import { M3Button, ErrorText } from "../components/m3_buttons.slint";
+import { M3TextArea } from "../components/m3_inputs.slint";
+import { TelemetryChip } from "../components/m3_badges.slint";
+
+export component PropertiesView inherits VerticalLayout {
+    in-out property <string> properties-text: "";
+    in property <string> properties-error: "";
+    in property <string> properties-status: "";
+    in property <bool> properties-dirty: false;
+    in property <bool> properties-loading: false;
+
+    callback touched();
+    callback save();
+    callback revert();
+
+    spacing: Theme.space-12;
+
+    HorizontalLayout {
+        spacing: Theme.space-8;
+        Text {
+            text: "server.properties";
+            color: Theme.on-surface;
+            font-size: Theme.headline-sm;
+            font-weight: 600;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        TelemetryChip {
+            y: (parent.height - self.height) / 2;
+            label: root.properties-dirty ? "Unsaved changes" : "Saved";
+            accent-color: root.properties-dirty ? Theme.status-starting : Theme.on-surface-variant;
+        }
+        if root.properties-loading: Text {
+            text: "Loading…";
+            color: Theme.on-surface-variant;
+            font-size: Theme.body-md;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.properties-error != "": ErrorText { content: root.properties-error; }
+
+    Text {
+        text: "Raw properties (comments and order preserved)";
+        color: Theme.on-surface-variant;
+        font-size: Theme.body-md;
+    }
+
+    M3TextArea {
+        vertical-stretch: 1;
+        text <=> root.properties-text;
+        font-family: "Noto Sans Mono";
+        font-size: Theme.body-md;
+        edited => { root.touched(); }
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space-8;
+        M3Button {
+            label: "Save";
+            variant: "filled";
+            enabled: root.properties-dirty && !root.properties-loading;
+            clicked => { root.save(); }
+        }
+        M3Button {
+            label: "Revert";
+            variant: "outlined";
+            enabled: root.properties-dirty && !root.properties-loading;
+            clicked => { root.revert(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: root.properties-status;
+            color: Theme.on-surface-variant;
+            font-size: Theme.body-md;
+            vertical-alignment: center;
+        }
+    }
+}

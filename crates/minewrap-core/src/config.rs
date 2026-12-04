@@ -134,6 +134,8 @@ pub struct DaemonSettings {
     pub unresponsive_after_failures: usize,
     #[serde(default)]
     pub defaults: InstanceDefaults,
+    #[serde(default)]
+    pub backup_defaults: BackupDefaults,
 }
 
 fn default_host() -> String {
@@ -162,6 +164,7 @@ impl Default for DaemonSettings {
             status_poll_interval: default_poll_interval(),
             unresponsive_after_failures: default_unresponsive(),
             defaults: InstanceDefaults::default(),
+            backup_defaults: BackupDefaults::default(),
         }
     }
 }
@@ -175,6 +178,7 @@ impl DaemonSettings {
             return Err("status_poll_interval must be >= 0.1".into());
         }
         self.defaults.validate()?;
+        self.backup_defaults.validate()?;
         Ok(())
     }
 }
@@ -418,6 +422,498 @@ impl DiscordConfig {
     }
 }
 
+/// Backup scope mode: `world` (worlds + config, skipping mod/plugin jars unless included)
+/// or `full` (entire `work_dir`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupMode {
+    #[default]
+    World,
+    Full,
+}
+
+/// Archive / snapshot engine for backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupEngine {
+    #[default]
+    TarZst,
+    TarGz,
+    Restic,
+    Kopia,
+}
+
+/// External deduplicated snapshot engine settings (`restic` / `kopia`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalEngineConfig {
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub password_env: String,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+impl ExternalEngineConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.repo.trim().is_empty() {
+            return Err("backup.external.repo must not be empty".into());
+        }
+        if self.password_env.trim().is_empty() {
+            return Err("backup.external.password_env must not be empty".into());
+        }
+        for arg in &self.extra_args {
+            if arg.trim().is_empty() {
+                return Err("backup.external.extra_args must not contain empty strings".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Daemon-level defaults for backups (`[daemon.backup_defaults]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupDefaults {
+    #[serde(default = "default_backup_dir")]
+    pub backup_dir: String,
+    #[serde(default = "default_zstd_level")]
+    pub zstd_level: i32,
+    #[serde(default = "default_true")]
+    pub low_priority: bool,
+    #[serde(default = "default_safety_margin_ratio")]
+    pub safety_margin_ratio: f64,
+    #[serde(default = "default_min_free_bytes")]
+    pub min_free_bytes: u64,
+    #[serde(default = "default_flush_timeout_seconds")]
+    pub flush_timeout_seconds: f64,
+    #[serde(default = "default_flush_settle_millis")]
+    pub flush_settle_millis: u64,
+    #[serde(default)]
+    pub allow_flush_timeout: bool,
+    #[serde(default)]
+    pub custom_save_done_regex: Option<String>,
+}
+
+fn default_backup_dir() -> String {
+    "./data/backups".to_string()
+}
+fn default_zstd_level() -> i32 {
+    3
+}
+fn default_safety_margin_ratio() -> f64 {
+    1.15
+}
+fn default_min_free_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+fn default_flush_timeout_seconds() -> f64 {
+    30.0
+}
+fn default_flush_settle_millis() -> u64 {
+    500
+}
+
+impl Default for BackupDefaults {
+    fn default() -> Self {
+        Self {
+            backup_dir: default_backup_dir(),
+            zstd_level: default_zstd_level(),
+            low_priority: true,
+            safety_margin_ratio: default_safety_margin_ratio(),
+            min_free_bytes: default_min_free_bytes(),
+            flush_timeout_seconds: default_flush_timeout_seconds(),
+            flush_settle_millis: default_flush_settle_millis(),
+            allow_flush_timeout: false,
+            custom_save_done_regex: None,
+        }
+    }
+}
+
+impl BackupDefaults {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.backup_dir.trim().is_empty() {
+            return Err("daemon.backup_defaults.backup_dir must not be empty".into());
+        }
+        if !(1..=19).contains(&self.zstd_level) {
+            return Err(format!(
+                "daemon.backup_defaults.zstd_level must be between 1 and 19, got {}",
+                self.zstd_level
+            ));
+        }
+        if !self.safety_margin_ratio.is_finite()
+            || self.safety_margin_ratio < 1.0
+            || self.safety_margin_ratio > 10.0
+        {
+            return Err(
+                "daemon.backup_defaults.safety_margin_ratio must be between 1.0 and 10.0".into(),
+            );
+        }
+        if !self.flush_timeout_seconds.is_finite() || self.flush_timeout_seconds < 1.0 {
+            return Err("daemon.backup_defaults.flush_timeout_seconds must be >= 1.0".into());
+        }
+        if let Some(pat) = &self.custom_save_done_regex {
+            regex::Regex::new(pat)
+                .map_err(|e| format!("invalid custom_save_done_regex: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Automated backup schedule configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<u64>,
+    #[serde(default)]
+    pub skip_if_offline: bool,
+    #[serde(default)]
+    pub run_missed_on_boot: bool,
+}
+
+impl BackupScheduleConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mins) = self.interval_minutes {
+            if mins == 0 {
+                return Err("backup.schedule.interval_minutes must be >= 1".into());
+            }
+        }
+        if self.enabled {
+            let has_cron = self
+                .cron
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_interval = self.interval_minutes.is_some();
+            if !has_cron && !has_interval {
+                return Err(
+                    "backup.schedule.enabled requires either `cron` or `interval_minutes`".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// GFS + storage-quota retention policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionConfig {
+    #[serde(default = "default_keep_last")]
+    pub keep_last: usize,
+    #[serde(default = "default_keep_daily")]
+    pub keep_daily: usize,
+    #[serde(default = "default_keep_weekly")]
+    pub keep_weekly: usize,
+    #[serde(default = "default_max_total_bytes")]
+    pub max_total_bytes: u64,
+}
+
+fn default_keep_last() -> usize {
+    5
+}
+fn default_keep_daily() -> usize {
+    7
+}
+fn default_keep_weekly() -> usize {
+    4
+}
+fn default_max_total_bytes() -> u64 {
+    50 * 1024 * 1024 * 1024
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            keep_last: default_keep_last(),
+            keep_daily: default_keep_daily(),
+            keep_weekly: default_keep_weekly(),
+            max_total_bytes: default_max_total_bytes(),
+        }
+    }
+}
+
+impl RetentionConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Per-instance backup Discord notification toggles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupNotifyConfig {
+    #[serde(default)]
+    pub on_start: bool,
+    #[serde(default = "default_true")]
+    pub on_success: bool,
+    #[serde(default = "default_true")]
+    pub on_failure: bool,
+}
+
+impl Default for BackupNotifyConfig {
+    fn default() -> Self {
+        Self {
+            on_start: false,
+            on_success: true,
+            on_failure: true,
+        }
+    }
+}
+
+impl BackupNotifyConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn default_s3_region() -> String {
+    "auto".to_string()
+}
+fn default_sftp_port() -> u16 {
+    22
+}
+
+/// Off-site / remote upload target configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RemoteTargetConfig {
+    Local {
+        name: String,
+        path: String,
+        #[serde(default = "default_true")]
+        retain_remote: bool,
+    },
+    S3 {
+        name: String,
+        #[serde(default)]
+        endpoint: Option<String>,
+        bucket: String,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default = "default_s3_region")]
+        region: String,
+        credentials_env: String,
+        #[serde(default = "default_true")]
+        retain_remote: bool,
+    },
+    Sftp {
+        name: String,
+        host: String,
+        #[serde(default = "default_sftp_port")]
+        port: u16,
+        username: String,
+        remote_dir: String,
+        #[serde(default)]
+        key_path: Option<String>,
+        #[serde(default)]
+        credentials_env: Option<String>,
+        #[serde(default = "default_true")]
+        retain_remote: bool,
+    },
+    WebDav {
+        name: String,
+        url: String,
+        credentials_env: String,
+        #[serde(default = "default_true")]
+        retain_remote: bool,
+    },
+    Rclone {
+        name: String,
+        remote_name: String,
+        remote_path: String,
+        #[serde(default)]
+        extra_flags: Vec<String>,
+        #[serde(default = "default_true")]
+        retain_remote: bool,
+    },
+}
+
+impl RemoteTargetConfig {
+    pub fn name(&self) -> &str {
+        match self {
+            RemoteTargetConfig::Local { name, .. }
+            | RemoteTargetConfig::S3 { name, .. }
+            | RemoteTargetConfig::Sftp { name, .. }
+            | RemoteTargetConfig::WebDav { name, .. }
+            | RemoteTargetConfig::Rclone { name, .. } => name,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name().trim().is_empty() {
+            return Err("remote target name must not be empty".into());
+        }
+        match self {
+            RemoteTargetConfig::Local { path, .. } => {
+                if path.trim().is_empty() {
+                    return Err("local remote `path` must not be empty".into());
+                }
+            }
+            RemoteTargetConfig::S3 {
+                bucket,
+                credentials_env,
+                ..
+            } => {
+                if bucket.trim().is_empty() {
+                    return Err("s3 remote `bucket` must not be empty".into());
+                }
+                if credentials_env.trim().is_empty() {
+                    return Err("s3 remote `credentials_env` must not be empty".into());
+                }
+            }
+            RemoteTargetConfig::Sftp {
+                host,
+                port,
+                username,
+                remote_dir,
+                ..
+            } => {
+                if host.trim().is_empty() {
+                    return Err("sftp remote `host` must not be empty".into());
+                }
+                if *port == 0 {
+                    return Err("sftp remote `port` must be between 1 and 65535".into());
+                }
+                if username.trim().is_empty() {
+                    return Err("sftp remote `username` must not be empty".into());
+                }
+                if remote_dir.trim().is_empty() {
+                    return Err("sftp remote `remote_dir` must not be empty".into());
+                }
+            }
+            RemoteTargetConfig::WebDav {
+                url,
+                credentials_env,
+                ..
+            } => {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err("webdav remote `url` must start with http:// or https://".into());
+                }
+                if credentials_env.trim().is_empty() {
+                    return Err("webdav remote `credentials_env` must not be empty".into());
+                }
+            }
+            RemoteTargetConfig::Rclone {
+                remote_name,
+                extra_flags,
+                ..
+            } => {
+                if remote_name.is_empty()
+                    || !remote_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err(format!(
+                        "rclone remote_name {remote_name:?} must match [A-Za-z0-9_-]+"
+                    ));
+                }
+                for flag in extra_flags {
+                    if !flag.starts_with('-')
+                        || flag.contains('\n')
+                        || flag.contains('\r')
+                        || flag.contains('\0')
+                    {
+                        return Err(format!("invalid rclone flag: {flag:?}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-instance backup configuration (`[instances.backup]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub engine: BackupEngine,
+    #[serde(default)]
+    pub mode: BackupMode,
+    #[serde(default)]
+    pub include_plugin_jars: bool,
+    #[serde(default = "default_true")]
+    pub include_mod_hashes: bool,
+    #[serde(default)]
+    pub extra_include: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub verify_after_write: bool,
+    #[serde(default)]
+    pub external: Option<ExternalEngineConfig>,
+    #[serde(default)]
+    pub schedule: BackupScheduleConfig,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+    #[serde(default)]
+    pub notifications: BackupNotifyConfig,
+    #[serde(default)]
+    pub remotes: Vec<RemoteTargetConfig>,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            engine: BackupEngine::default(),
+            mode: BackupMode::default(),
+            include_plugin_jars: false,
+            include_mod_hashes: true,
+            extra_include: Vec::new(),
+            exclude_globs: Vec::new(),
+            verify_after_write: true,
+            external: None,
+            schedule: BackupScheduleConfig::default(),
+            retention: RetentionConfig::default(),
+            notifications: BackupNotifyConfig::default(),
+            remotes: Vec::new(),
+        }
+    }
+}
+
+impl BackupConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if matches!(self.engine, BackupEngine::Restic | BackupEngine::Kopia) {
+            match &self.external {
+                Some(ext) => ext.validate()?,
+                None => {
+                    return Err(format!(
+                        "backup.external must be configured when engine is {:?}",
+                        self.engine
+                    ));
+                }
+            }
+        } else if let Some(ext) = &self.external {
+            ext.validate()?;
+        }
+        for pat in &self.exclude_globs {
+            glob::Pattern::new(pat)
+                .map_err(|e| format!("invalid backup.exclude_globs pattern {pat:?}: {e}"))?;
+        }
+        self.schedule.validate()?;
+        self.retention.validate()?;
+        self.notifications.validate()?;
+        let mut seen = std::collections::HashSet::new();
+        for remote in &self.remotes {
+            remote.validate()?;
+            if !seen.insert(remote.name()) {
+                return Err(format!("duplicate backup remote name: {:?}", remote.name()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-instance config, port of `InstanceConfig`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -445,6 +941,8 @@ pub struct InstanceConfig {
     pub rcon: Option<RconConfig>,
     #[serde(default)]
     pub discord: DiscordConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
 }
 
 fn default_java() -> String {
@@ -510,6 +1008,7 @@ impl InstanceConfig {
         self.probe.validate()?;
         self.restart.validate()?;
         self.discord.validate()?;
+        self.backup.validate()?;
         Ok(())
     }
 }
@@ -546,11 +1045,16 @@ impl DaemonConfig {
         Ok(())
     }
 
-    /// Paths (`data_dir`, `work_dir`) resolved against the config file dir.
+    /// Paths (`data_dir`, `backup_dir`, `work_dir`) resolved against the config file dir.
     pub fn resolve_paths(&mut self, base: &std::path::Path) {
         let data_dir = std::path::PathBuf::from(&self.daemon.data_dir);
         if data_dir.is_relative() {
             self.daemon.data_dir = base.join(data_dir).to_string_lossy().to_string();
+        }
+        let backup_dir = std::path::PathBuf::from(&self.daemon.backup_defaults.backup_dir);
+        if backup_dir.is_relative() {
+            self.daemon.backup_defaults.backup_dir =
+                base.join(backup_dir).to_string_lossy().to_string();
         }
         for inst in &mut self.instances {
             let work = std::path::PathBuf::from(&inst.work_dir);
@@ -592,11 +1096,18 @@ impl DaemonConfig {
         }
         let data = self.to_toml()?;
         let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
+        let _ = std::fs::remove_file(&tmp);
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
         }
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         Ok(())
@@ -621,6 +1132,7 @@ impl DaemonConfig {
             "probe": cfg.probe,
             "restart": cfg.restart,
             "rcon": cfg.rcon,
+            "backup": cfg.backup,
             "discord": {
                 "enabled": cfg.discord.enabled,
                 "webhook_set": cfg.discord.webhook_set(),
@@ -639,7 +1151,8 @@ impl DaemonConfig {
     /// Patch one instance (masked writes; `webhook_url` is write-only),
     /// persist + validate. Callers get 422-safe errors here.
     pub fn patch_instance(&mut self, id: &str, patch: serde_json::Value) -> Result<(), String> {
-        let inst = self
+        let mut candidate = self.clone();
+        let inst = candidate
             .instances
             .iter_mut()
             .find(|c| c.id == id)
@@ -695,8 +1208,30 @@ impl DaemonConfig {
             for (k, v) in d {
                 match k.as_str() {
                     "host" => inst.probe.host = v.as_str().unwrap_or("").to_string(),
-                    "port" => inst.probe.port = v.as_u64().unwrap_or(25565) as u16,
+                    "port" => {
+                        let raw = v
+                            .as_u64()
+                            .ok_or_else(|| "probe.port must be an integer".to_string())?;
+                        inst.probe.port = u16::try_from(raw)
+                            .map_err(|_| "probe.port must be between 1 and 65535".to_string())?;
+                    }
                     "query_enabled" => inst.probe.query_enabled = v.as_bool().unwrap_or(false),
+                    "query_port" => {
+                        if v.is_null() {
+                            inst.probe.query_port = None;
+                        } else {
+                            let raw = v.as_u64().ok_or_else(|| {
+                                "probe.query_port must be an integer or null".to_string()
+                            })?;
+                            let port = u16::try_from(raw).map_err(|_| {
+                                "probe.query_port must be between 1 and 65535".to_string()
+                            })?;
+                            if port == 0 {
+                                return Err("probe.query_port must be between 1 and 65535".into());
+                            }
+                            inst.probe.query_port = Some(port);
+                        }
+                    }
                     "timeout" => inst.probe.timeout = v.as_f64().unwrap_or(3.0).max(0.1),
                     _ => {}
                 }
@@ -719,6 +1254,15 @@ impl DaemonConfig {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(rcon_val) = patch.get("rcon") {
+            if rcon_val.is_null() {
+                inst.rcon = None;
+            } else {
+                let rcon: RconConfig = serde_json::from_value(rcon_val.clone())
+                    .map_err(|e| format!("invalid rcon config: {e}"))?;
+                inst.rcon = Some(rcon);
             }
         }
         if let Some(d) = patch.get("discord").and_then(|v| v.as_object()) {
@@ -764,7 +1308,8 @@ impl DaemonConfig {
         }
 
         inst.validate()?;
-        self.validate()?;
+        candidate.validate()?;
+        *self = candidate;
         Ok(())
     }
 }
@@ -891,6 +1436,7 @@ interval_seconds = 0.05
             restart: RestartConfig::default(),
             rcon: None,
             discord: DiscordConfig::default(),
+            backup: BackupConfig::default(),
         }];
         cfg.resolve_paths(std::path::Path::new("/tmp/cfg"));
         // PathBuf::join keeps `.` segments; the logical result is /tmp/cfg/data.
@@ -920,6 +1466,7 @@ interval_seconds = 0.05
             restart: RestartConfig::default(),
             rcon: None,
             discord: DiscordConfig::default(),
+            backup: BackupConfig::default(),
         });
         cfg
     }
@@ -964,5 +1511,144 @@ interval_seconds = 0.05
         cfg.patch_instance("survival", serde_json::json!({ "java_wrapper": [] }))
             .unwrap();
         assert!(cfg.instances[0].java_wrapper.is_empty());
+    }
+
+    #[test]
+    fn patch_instance_does_not_mutate_on_validation_error() {
+        let mut cfg = config_with_instance();
+        let err = cfg
+            .patch_instance(
+                "survival",
+                serde_json::json!({
+                    "name": "Mutated Name",
+                    "probe": { "port": 70000 }
+                }),
+            )
+            .unwrap_err();
+        assert!(err.contains("probe.port"));
+        assert_eq!(cfg.instances[0].name, "");
+        assert_eq!(cfg.instances[0].probe.port, 25565);
+    }
+
+    #[test]
+    fn backup_config_backward_compat_and_full_parse() {
+        let legacy = r#"
+[daemon]
+host = "127.0.0.1"
+port = 8080
+
+[[instances]]
+id = "smp"
+work_dir = "/srv/smp"
+"#;
+        let parsed = DaemonConfig::parse_toml(legacy).unwrap();
+        assert!(!parsed.instances[0].backup.enabled);
+        assert_eq!(parsed.instances[0].backup.mode, BackupMode::World);
+        assert_eq!(parsed.instances[0].backup.engine, BackupEngine::TarZst);
+        assert_eq!(parsed.daemon.backup_defaults.zstd_level, 3);
+
+        let full = r#"
+[daemon.backup_defaults]
+backup_dir = "./backups"
+zstd_level = 5
+low_priority = true
+safety_margin_ratio = 1.2
+min_free_bytes = 1048576
+flush_timeout_seconds = 20.0
+flush_settle_millis = 250
+
+[[instances]]
+id = "smp"
+work_dir = "/srv/smp"
+
+[instances.backup]
+enabled = true
+engine = "restic"
+mode = "full"
+include_plugin_jars = true
+include_mod_hashes = false
+extra_include = ["config/"]
+exclude_globs = ["*.tmp"]
+verify_after_write = true
+
+[instances.backup.external]
+repo = "s3:s3.amazonaws.com/my-bucket"
+password_env = "RESTIC_PASSWORD"
+extra_args = ["--verbose"]
+
+[instances.backup.schedule]
+enabled = true
+interval_minutes = 60
+
+[instances.backup.retention]
+keep_last = 3
+keep_daily = 7
+keep_weekly = 2
+max_total_bytes = 1073741824
+
+[instances.backup.notifications]
+on_start = true
+on_success = true
+on_failure = true
+
+[[instances.backup.remotes]]
+name = "offsite-s3"
+kind = "s3"
+bucket = "mc-backups"
+prefix = "smp/"
+region = "auto"
+credentials_env = "MINEWRAP_S3"
+
+[[instances.backup.remotes]]
+name = "rclone-drive"
+kind = "rclone"
+remote_name = "gdrive_main"
+remote_path = "backups/smp"
+extra_flags = ["--transfers=4"]
+"#;
+        let parsed_full = DaemonConfig::parse_toml(full).unwrap();
+        assert!(parsed_full.instances[0].backup.enabled);
+        assert_eq!(parsed_full.instances[0].backup.engine, BackupEngine::Restic);
+        assert_eq!(parsed_full.instances[0].backup.mode, BackupMode::Full);
+        assert_eq!(parsed_full.instances[0].backup.remotes.len(), 2);
+    }
+
+    #[test]
+    fn backup_config_validation_rejects_bad_inputs() {
+        let bad_unknown = r#"
+[daemon.backup_defaults]
+unknown_key = 123
+"#;
+        assert!(DaemonConfig::parse_toml(bad_unknown).is_err());
+
+        let bad_zstd = r#"
+[daemon.backup_defaults]
+zstd_level = 99
+"#;
+        assert!(DaemonConfig::parse_toml(bad_zstd).is_err());
+
+        let bad_rclone = r#"
+[[instances]]
+id = "smp"
+work_dir = "/srv/smp"
+
+[[instances.backup.remotes]]
+name = "bad"
+kind = "rclone"
+remote_name = "bad;rm -rf /"
+remote_path = "x"
+"#;
+        assert!(DaemonConfig::parse_toml(bad_rclone).is_err());
+
+        let missing_external = r#"
+[[instances]]
+id = "smp"
+work_dir = "/srv/smp"
+
+[instances.backup]
+enabled = true
+engine = "kopia"
+"#;
+        assert!(DaemonConfig::parse_toml(missing_external).is_err());
     }
 }

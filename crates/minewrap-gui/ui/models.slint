@@ -1,0 +1,72 @@
+// Shared data models exchanged between Rust and Slint.
+
+export struct LogLine {
+    seq: int,
+    ts: string,
+    tag: string,
+    level: int, // 0 INFO, 1 WARN, 2 ERROR, 3 DEBUG
+    msg: string,
+}
+
+export struct InstRow {
+    id: string,
+    name: string,
+    state: string, // combined_state label
+    code: int,     // 0 online, 1 starting, 2 stopping, 3 offline,
+                   // 4 crashed, 5 unresponsive, 6 unknown
+}
+
+export struct NodeRow {
+    id: string,
+    name: string,
+    url: string,
+    is_local: bool,
+    state: string,
+    code: int,
+    instances: [InstRow],
+}
+
+export struct ModRow {
+    name: string,
+    size: string,
+    enabled: bool,
+}
+
+export struct ThemePresetRow {
+    id: string,
+    name: string,
+    family: string,
+    is-dark: bool,
+    supports-accents: bool,
+    preview-surface: color,
+    preview-primary: color,
+    preview-secondary: color,
+    preview-tertiary: color,
+}
+
+export struct ThemeAccentRow {
+    id: string,
+    name: string,
+    swatch: color,
+}
+
+export struct BackupRow {
+    id: string,
+    created-at: string,
+    trigger: string,
+    mode: string,
+    engine: string,
+    tag: string,
+    pinned: bool,
+    size-label: string,
+    file-count: int,
+    sha256-short: string,
+    sha256-full: string,
+    verified: bool,
+}
+
+export struct BackupModHashRow {
+    filename: string,
+    sha256-short: string,
+    size-label: string,
+}
