@@ -10,8 +10,10 @@ use std::path::Path;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use minewrap_core::backup::{BackupRecord, BackupTrigger, RestoreScope};
-use minewrap_core::config::{BackupEngine, BackupMode, ExternalEngineConfig, RetentionConfig};
+use minewrap_core::backup::{BackupEngineStatus, BackupRecord, BackupTrigger, RestoreScope};
+use minewrap_core::config::{
+    BackupConfig, BackupEngine, BackupMode, ExternalEngineConfig, RetentionConfig,
+};
 
 /// Parsed summary returned by `restic backup --json` or `kopia snapshot create --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,5 +655,128 @@ pub async fn delete_external_snapshot(
             Ok(())
         }
         other => Err(format!("{other:?} is not an external snapshot engine")),
+    }
+}
+
+fn probe_external_binary(bin: &str, version_arg: &str) -> (bool, Option<String>) {
+    match std::process::Command::new(bin).arg(version_arg).output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let first_line = stdout
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(ToString::to_string);
+            (true, first_line)
+        }
+        _ => (false, None),
+    }
+}
+
+fn external_engine_status(
+    name: &str,
+    engine: BackupEngine,
+    version_arg: &str,
+    cfg: &BackupConfig,
+) -> BackupEngineStatus {
+    let (installed, version) = probe_external_binary(name, version_arg);
+    let configured = cfg.external.is_some()
+        && (cfg.engine == engine
+            || matches!(cfg.engine, BackupEngine::TarZst | BackupEngine::TarGz));
+    let available = installed && configured;
+    let detail = if !installed {
+        format!("Not installed on host PATH — install {name} package")
+    } else if !configured {
+        "Installed, but [instances.backup.external] is not configured".to_string()
+    } else if let Some(ver) = version {
+        format!("Ready ({ver})")
+    } else {
+        "Ready".to_string()
+    };
+    BackupEngineStatus {
+        engine: name.to_string(),
+        built_in: false,
+        installed,
+        configured,
+        available,
+        detail,
+    }
+}
+
+/// Detect availability and configuration readiness for all backup engines.
+pub fn detect_engine_statuses(cfg: &BackupConfig) -> Vec<BackupEngineStatus> {
+    vec![
+        BackupEngineStatus {
+            engine: "tar_zst".to_string(),
+            built_in: true,
+            installed: true,
+            configured: true,
+            available: true,
+            detail: "Built-in pure Rust (no extra packages)".to_string(),
+        },
+        BackupEngineStatus {
+            engine: "tar_gz".to_string(),
+            built_in: true,
+            installed: true,
+            configured: true,
+            available: true,
+            detail: "Built-in pure Rust (no extra packages)".to_string(),
+        },
+        external_engine_status("restic", BackupEngine::Restic, "version", cfg),
+        external_engine_status("kopia", BackupEngine::Kopia, "--version", cfg),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_engine_statuses_reports_built_in_and_round_trips() {
+        let mut cfg = BackupConfig::default();
+        let statuses = detect_engine_statuses(&cfg);
+        assert_eq!(statuses.len(), 4);
+
+        for name in ["tar_zst", "tar_gz"] {
+            let st = statuses.iter().find(|s| s.engine == name).unwrap();
+            assert!(st.built_in);
+            assert!(st.installed);
+            assert!(st.configured);
+            assert!(st.available);
+            assert_eq!(st.detail, "Built-in pure Rust (no extra packages)");
+        }
+
+        for name in ["restic", "kopia"] {
+            let st = statuses.iter().find(|s| s.engine == name).unwrap();
+            assert!(!st.built_in);
+            assert!(!st.configured);
+            assert!(!st.available);
+        }
+
+        // When external is configured for restic, restic is configured while kopia is not.
+        cfg.engine = BackupEngine::Restic;
+        cfg.external = Some(ExternalEngineConfig {
+            repo: "/tmp/restic-repo".to_string(),
+            password_env: "RESTIC_PASSWORD".to_string(),
+            extra_args: Vec::new(),
+        });
+        let configured_statuses = detect_engine_statuses(&cfg);
+        let restic = configured_statuses
+            .iter()
+            .find(|s| s.engine == "restic")
+            .unwrap();
+        let kopia = configured_statuses
+            .iter()
+            .find(|s| s.engine == "kopia")
+            .unwrap();
+        assert!(restic.configured);
+        assert_eq!(restic.available, restic.installed);
+        assert!(!kopia.configured);
+        assert!(!kopia.available);
+
+        // DTO JSON round-trip.
+        let json = serde_json::to_string(&configured_statuses).unwrap();
+        let decoded: Vec<BackupEngineStatus> = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, configured_statuses);
     }
 }

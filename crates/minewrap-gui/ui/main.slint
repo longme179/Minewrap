@@ -42,6 +42,7 @@ component InstanceSidebar inherits Rectangle {
         width: parent.width;
         height: parent.height;
         VerticalLayout {
+            alignment: start;
             padding: Theme.space-12;
             spacing: Theme.space-6;
             Text {
@@ -255,6 +256,8 @@ export component App inherits Window {
     in-out property <string> backup-trigger-mode: "world";
     in-out property <string> backup-trigger-engine: "tar_zst";
     in-out property <string> backup-trigger-tag: "";
+    in-out property <string> backup-engine-note: "";
+    in-out property <bool> backup-engine-available: true;
     in-out property <bool> backups-busy: false;
     in-out property <bool> backups-loading: false;
     in-out property <string> backups-summary: "";
@@ -348,6 +351,7 @@ export component App inherits Window {
     callback theme-toggle-reduced-motion(bool);
     callback theme-select-font-scale(string);
     callback backup-trigger(string, string, string);
+    callback backup-engine-changed(string);
     callback backup-prune();
     callback backup-refresh();
     callback backup-toggle-pin(string, bool);
@@ -472,6 +476,7 @@ export component App inherits Window {
                                 if !root.is-compact: HorizontalLayout {
                                     spacing: Theme.space-10;
                                     VerticalLayout {
+                                        horizontal-stretch: 1;
                                         alignment: center;
                                         spacing: 2px;
                                         Text {
@@ -482,6 +487,7 @@ export component App inherits Window {
                                             overflow: elide;
                                         }
                                         if root.instance-name != "": HorizontalLayout {
+                                            alignment: start;
                                             spacing: Theme.space-6;
                                             VerticalLayout {
                                                 alignment: center;
@@ -506,7 +512,6 @@ export component App inherits Window {
                                             }
                                         }
                                     }
-                                    Rectangle { horizontal-stretch: 1; }
 
                                     VerticalLayout {
                                         alignment: center;
@@ -750,6 +755,8 @@ export component App inherits Window {
                                 trigger-mode <=> root.backup-trigger-mode;
                                 trigger-engine <=> root.backup-trigger-engine;
                                 trigger-tag <=> root.backup-trigger-tag;
+                                engine-note: root.backup-engine-note;
+                                engine-available: root.backup-engine-available;
                                 busy: root.backups-busy;
                                 loading: root.backups-loading;
                                 summary: root.backups-summary;
@@ -772,6 +779,7 @@ export component App inherits Window {
                                 manifest-mod-count: root.backup-manifest-mod-count;
                                 manifest-mods: root.backup-manifest-mods;
                                 trigger-backup(m, e, t) => { root.backup-trigger(m, e, t); }
+                                engine-changed(e) => { root.backup-engine-changed(e); }
                                 prune-backups => { root.backup-prune(); }
                                 refresh-backups => { root.backup-refresh(); }
                                 toggle-pin(id, pinned) => { root.backup-toggle-pin(id, pinned); }

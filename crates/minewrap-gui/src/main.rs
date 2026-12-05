@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use minewrap_remote::types::{
-    BackupProgressDto, BackupRecordDto, HealthResponse, InstanceSummaryDto, LogLineDto,
+    BackupEngineStatus, BackupProgressDto, BackupRecordDto, HealthResponse, InstanceSummaryDto,
+    LogLineDto,
 };
 use minewrap_gui::config_view::{
     DiscordForm, RAM_MIN_MB, SettingsForm, WizardForm, config_save_error_text,
@@ -98,6 +99,8 @@ struct State {
     mods_filter: String,
     /// Cached backup records for the selected instance.
     backups: Vec<BackupRecordDto>,
+    /// Cached backup engine availability for the selected instance.
+    backup_engines: Vec<BackupEngineStatus>,
     /// Instance captured when opening a backup confirmation dialog (delete/prune).
     confirm_instance: Option<String>,
     /// Whether deleting the pending backup requires `?force=true` (pinned).
@@ -649,6 +652,8 @@ fn update_backups_daemon_support(ui: &App, state: &State) {
 /// Load `GET …/backups` for `id` on `node_id` into the Backups panel.
 fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
     state.backups.clear();
+    state.backup_engines.clear();
+    apply_backup_engine_status(ui, &state.backup_engines);
     ui.set_backups(ModelRc::new(VecModel::from(Vec::<BackupRow>::new())));
     ui.set_backups_selected_id("".into());
     ui.set_backups_summary("".into());
@@ -769,6 +774,20 @@ fn apply_backup_records(ui: &App, state: &mut State, records: Vec<BackupRecordDt
         if count == 1 { "" } else { "s" }
     );
     ui.set_backups_summary(summary.into());
+}
+
+fn apply_backup_engine_status(ui: &App, engines: &[BackupEngineStatus]) {
+    let selected = ui.get_backup_trigger_engine().to_string();
+    if let Some(status) = engines.iter().find(|e| e.engine == selected) {
+        ui.set_backup_engine_available(status.available);
+        ui.set_backup_engine_note(status.detail.clone().into());
+    } else if selected == "tar_zst" || selected == "tar_gz" {
+        ui.set_backup_engine_available(true);
+        ui.set_backup_engine_note("Ready (built-in, zero external dependencies)".into());
+    } else {
+        ui.set_backup_engine_available(true);
+        ui.set_backup_engine_note("".into());
+    }
 }
 
 /// Read the live Notifications form from Slint properties.
@@ -1228,6 +1247,7 @@ fn main() -> Result<(), slint::PlatformError> {
         mods: Vec::new(),
         mods_filter: String::new(),
         backups: Vec::new(),
+        backup_engines: Vec::new(),
         confirm_instance: None,
         backup_delete_force: false,
         node_health: HashMap::new(),
@@ -1909,6 +1929,15 @@ fn main() -> Result<(), slint::PlatformError> {
                     tag: tag_opt,
                 })
                 .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_engine_changed(move |_engine| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            apply_backup_engine_status(&ui, &st.backup_engines);
         });
     }
     {
@@ -2647,6 +2676,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         match result {
                             Ok(resp) => {
                                 ui.set_backups_error("".into());
+                                st.backup_engines = resp.engines;
+                                apply_backup_engine_status(&ui, &st.backup_engines);
                                 apply_backup_records(&ui, &mut st, resp.records, resp.total_bytes);
                                 if let Some(job) = resp.active_job {
                                     apply_backup_progress(&ui, &job);

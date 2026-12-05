@@ -1,5 +1,14 @@
 # Release notes
 
+## v1.12.3
+
+- **UI Polish (`minewrap-gui`).**
+  - Fixed stretched solo cards and missing visual boundaries in `Nodes` and `Backups` (`alignment: start` on `ScrollView` `VerticalLayout`s + `vertical-stretch: 0` on cards + explicit `outline-variant` borders + `Nodes` header row).
+  - Fixed `"cobbl..."` instance name truncation in the wide Top App Bar when offline by giving the title column `horizontal-stretch: 1` instead of a greedy spacer.
+- **Backup Engine Availability Detection (`minewrap-core`, `minewrapd`, `minewrap-remote`, `minewrap-gui`).**
+  - Added `BackupEngineStatus` (`built_in`, `installed`, `configured`, `available`, `detail`) in `GET /api/v1/instances/{id}/backups` (`engines`).
+  - `tar_zst` and `tar_gz` are built-in pure Rust (zero external packages required); `restic` and `kopia` are auto-detected on host `PATH` and `[instances.backup.external]` config, with clear inline status and `Backup Now` gating in the Backups view.
+
 ## v1.12.2
 
 - **Fixed `gone: 404 from remote` on the Backups tab.** A stale `minewrapd` (<= v1.11.x) that outlived a GUI upgrade was silently reused (all versions report `api_version 1.0`) and returned 404 for the new `/backups` routes. The daemon now advertises `capabilities` in `/health`, the GUI tracks `daemon_version` per node, highlights outdated daemons in the status bar, shows a **Daemon Upgrade Required** card (with a double-confirmed **Restart Local Daemon** action) instead of the raw error, and `minewrap-remote` now preserves the daemon's 404 `detail`.

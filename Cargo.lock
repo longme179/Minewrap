@@ -3169,7 +3169,7 @@ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minewrap-core"
-version = "1.12.2"
+version = "1.12.3"
 dependencies = [
  "chrono",
  "flate2",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "minewrap-gui"
-version = "1.12.2"
+version = "1.12.3"
 dependencies = [
  "arboard",
  "chrono",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "minewrap-remote"
-version = "1.12.2"
+version = "1.12.3"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "minewrapd"
-version = "1.12.2"
+version = "1.12.3"
 dependencies = [
  "anyhow",
  "axum",
