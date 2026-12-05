@@ -1,0 +1,134 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Check & Test (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Slint system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev
+
+      - name: Cargo check (workspace)
+        run: cargo check --workspace --all-targets
+
+      - name: Cargo check (GUI --no-default-features)
+        run: cargo check -p minewrap-gui --no-default-features
+
+      - name: Cargo test (workspace)
+        run: cargo test --workspace
+
+  build-linux:
+    name: Build Linux x86_64 Binaries & AppImage
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build & AppImage prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev librsvg2-bin file
+
+      - name: Build release binaries & AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: ./packaging/build-linux.sh
+
+      - name: Stage standalone binaries & SHA256SUMS
+        run: |
+          cp target/release/minewrapd dist/minewrapd-linux-x86_64
+          cp target/release/minewrap-gui dist/minewrap-gui-linux-x86_64
+          chmod +x dist/minewrapd-linux-x86_64 dist/minewrap-gui-linux-x86_64
+          (cd dist && sha256sum Minewrap-x86_64.AppImage minewrapd-linux-x86_64 minewrap-gui-linux-x86_64 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: minewrap-linux-x86_64
+          path: |
+            dist/Minewrap-x86_64.AppImage
+            dist/minewrapd-linux-x86_64
+            dist/minewrap-gui-linux-x86_64
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - "$TAG" <<'PY'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          text = pathlib.Path("docs/RELEASE_NOTES.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## {re.escape(tag)}\b.*?(?=^## v|\Z)", text, re.M | re.S)
+          if m:
+              pathlib.Path("/tmp/release-notes.md").write_text(m.group(0).strip() + "\n", encoding="utf-8")
+          PY
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              dist/Minewrap-x86_64.AppImage \
+              dist/minewrapd-linux-x86_64 \
+              dist/minewrap-gui-linux-x86_64 \
+              dist/SHA256SUMS.txt
+          elif [ -s /tmp/release-notes.md ]; then
+            gh release create "$TAG" \
+              --title "Minewrap $TAG" \
+              --notes-file /tmp/release-notes.md \
+              dist/Minewrap-x86_64.AppImage \
+              dist/minewrapd-linux-x86_64 \
+              dist/minewrap-gui-linux-x86_64 \
+              dist/SHA256SUMS.txt
+          else
+            gh release create "$TAG" \
+              --title "Minewrap $TAG" \
+              --generate-notes \
+              dist/Minewrap-x86_64.AppImage \
+              dist/minewrapd-linux-x86_64 \
+              dist/minewrap-gui-linux-x86_64 \
+              dist/SHA256SUMS.txt
+          fi
