@@ -101,6 +101,10 @@ struct State {
     backups: Vec<BackupRecordDto>,
     /// Cached backup engine availability for the selected instance.
     backup_engines: Vec<BackupEngineStatus>,
+    /// Cached `backup` JSON object from `GET .../config` for external engine edits.
+    backup_cfg_raw: Option<serde_json::Value>,
+    /// True while saving `[instances.backup.external]` via `PUT .../config`.
+    backup_ext_saving: bool,
     /// Instance captured when opening a backup confirmation dialog (delete/prune).
     confirm_instance: Option<String>,
     /// Whether deleting the pending backup requires `?force=true` (pinned).
@@ -653,7 +657,10 @@ fn update_backups_daemon_support(ui: &App, state: &State) {
 fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
     state.backups.clear();
     state.backup_engines.clear();
+    state.backup_cfg_raw = None;
+    state.backup_ext_saving = false;
     apply_backup_engine_status(ui, &state.backup_engines);
+    ui.set_backup_ext_saving(false);
     ui.set_backups(ModelRc::new(VecModel::from(Vec::<BackupRow>::new())));
     ui.set_backups_selected_id("".into());
     ui.set_backups_summary("".into());
@@ -670,9 +677,14 @@ fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
         return;
     }
     ui.set_backups_loading(true);
+    state.config_target = Some("backups".into());
     state
         .cmd_tx
         .send(Cmd::ListBackups(node_id.to_string(), id.to_string()))
+        .ok();
+    state
+        .cmd_tx
+        .send(Cmd::GetConfig(node_id.to_string(), id.to_string()))
         .ok();
 }
 
@@ -1248,6 +1260,8 @@ fn main() -> Result<(), slint::PlatformError> {
         mods_filter: String::new(),
         backups: Vec::new(),
         backup_engines: Vec::new(),
+        backup_cfg_raw: None,
+        backup_ext_saving: false,
         confirm_instance: None,
         backup_delete_force: false,
         node_health: HashMap::new(),
@@ -1943,6 +1957,65 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui_weak.clone();
+        ui.on_backup_save_external(move |repo, pw_env| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, instance)) = selection(&st) else { return };
+            let mut backup_obj = st
+                .backup_cfg_raw
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(map) = backup_obj.as_object_mut() {
+                map.insert(
+                    "external".into(),
+                    serde_json::json!({
+                        "repo": repo.trim(),
+                        "password_env": pw_env.trim(),
+                    }),
+                );
+            }
+            st.backup_ext_saving = true;
+            ui.set_backup_ext_saving(true);
+            ui.set_backups_error("".into());
+            st.cmd_tx
+                .send(Cmd::UpdateConfig(
+                    node,
+                    instance,
+                    serde_json::json!({ "backup": backup_obj }),
+                ))
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
+        ui.on_backup_clear_external(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some((node, instance)) = selection(&st) else { return };
+            let mut backup_obj = st
+                .backup_cfg_raw
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(map) = backup_obj.as_object_mut() {
+                map.remove("external");
+            }
+            st.backup_ext_saving = true;
+            ui.set_backup_ext_saving(true);
+            ui.set_backups_error("".into());
+            ui.set_backup_ext_repo("".into());
+            st.cmd_tx
+                .send(Cmd::UpdateConfig(
+                    node,
+                    instance,
+                    serde_json::json!({ "backup": backup_obj }),
+                ))
+                .ok();
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui_weak.clone();
         ui.on_backup_prune(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
             let st = state.borrow();
@@ -2458,6 +2531,29 @@ fn main() -> Result<(), slint::PlatformError> {
                             "notifications" => {
                                 apply_notifications(&ui, &mut st, &value);
                             }
+                            "backups" => {
+                                if let Some(b) = value.get("backup") {
+                                    st.backup_cfg_raw = Some(b.clone());
+                                    if let Some(ext) = b.get("external") {
+                                        let repo = ext
+                                            .get("repo")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let pw = ext
+                                            .get("password_env")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("MINEWRAP_BACKUP_PASSWORD");
+                                        ui.set_backup_ext_repo(repo.into());
+                                        ui.set_backup_ext_password_env(pw.into());
+                                    } else {
+                                        ui.set_backup_ext_repo("".into());
+                                        ui.set_backup_ext_password_env(
+                                            "MINEWRAP_BACKUP_PASSWORD".into(),
+                                        );
+                                    }
+                                }
+                            }
                             _ => apply_settings(&ui, &mut st, &value),
                         }
                     }
@@ -2471,6 +2567,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             "notifications" => {
                                 ui.set_notif_load_error(e.into());
                             }
+                            "backups" => {}
                             _ => {
                                 ui.set_settings_error(e.into());
                                 ui.set_settings_loading(false);
@@ -2478,9 +2575,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     UiMsg::ConfigSaved(Ok(())) => {
-                        // Older daemons answer 200 but drop java_wrapper.
-                        // Never claim success for a value they cannot store.
-                        if !ui.get_settings_wrapper_supported()
+                        if st.backup_ext_saving {
+                            st.backup_ext_saving = false;
+                            ui.set_backup_ext_saving(false);
+                            ui.set_backup_ext_open(false);
+                            ui.set_backups_status("Saved [instances.backup.external].".into());
+                            if let Some((node, id)) = selection(&st) {
+                                load_backups(&ui, &mut st, &node, &id);
+                            }
+                        } else if !ui.get_settings_wrapper_supported()
                             && !ui.get_settings_java_wrapper().trim().is_empty()
                         {
                             st.settings_dirty = true;
@@ -2500,8 +2603,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     UiMsg::ConfigSaved(Err(e)) => {
-                        ui.set_settings_error(config_save_error_text(&e).into());
-                        ui.set_settings_loading(false);
+                        if st.backup_ext_saving {
+                            st.backup_ext_saving = false;
+                            ui.set_backup_ext_saving(false);
+                            ui.set_backups_error(e.into());
+                        } else {
+                            ui.set_settings_error(config_save_error_text(&e).into());
+                            ui.set_settings_loading(false);
+                        }
                     }
                     UiMsg::PropertiesFetched(Ok(value)) => {
                         let text = value

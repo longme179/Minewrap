@@ -27,6 +27,10 @@ export component BackupsView inherits VerticalLayout {
     in-out property <string> trigger-tag: "";
     in property <string> engine-note: "";
     in property <bool> engine-available: true;
+    in-out property <string> ext-repo: "";
+    in-out property <string> ext-password-env: "MINEWRAP_BACKUP_PASSWORD";
+    in-out property <bool> ext-open: false;
+    in property <bool> ext-saving: false;
     in property <bool> busy: false;
     in property <bool> loading: false;
     in property <string> summary: "";
@@ -57,6 +61,8 @@ export component BackupsView inherits VerticalLayout {
 
     callback trigger-backup(string, string, string);
     callback engine-changed(string);
+    callback save-external(string, string);
+    callback clear-external();
     callback prune-backups();
     callback refresh-backups();
     callback toggle-pin(string, bool);
@@ -265,11 +271,95 @@ export component BackupsView inherits VerticalLayout {
                     }
                 }
             }
-            if root.engine-note != "": Text {
-                text: root.engine-note;
-                color: root.engine-available ? Theme.on-surface-variant : Theme.status-starting;
-                font-size: Theme.label-sm;
-                wrap: word-wrap;
+            if root.engine-note != "": HorizontalLayout {
+                spacing: Theme.space-8;
+                Text {
+                    text: root.engine-note;
+                    color: root.engine-available ? Theme.on-surface-variant : Theme.status-starting;
+                    font-size: Theme.label-sm;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.trigger-engine == "restic" || root.trigger-engine == "kopia": VerticalLayout {
+                    alignment: center;
+                    M3Button {
+                        label: root.ext-open ? "Hide setup" : "Configure";
+                        variant: "outlined";
+                        compact: true;
+                        enabled: root.instance-id != "" && root.daemon-supported;
+                        clicked => { root.ext-open = !root.ext-open; }
+                    }
+                }
+            }
+            if (root.trigger-engine == "restic" || root.trigger-engine == "kopia") && (root.ext-open || !root.engine-available) && root.instance-id != "" && root.daemon-supported: Rectangle {
+                background: Theme.surface-container-low;
+                border-radius: Theme.shape-sm;
+                border-width: 1px;
+                border-color: Theme.outline-variant;
+                VerticalLayout {
+                    padding: Theme.space-10;
+                    spacing: Theme.space-8;
+                    Text {
+                        text: "External Engine Setup ([instances.backup.external])";
+                        color: Theme.on-surface;
+                        font-size: Theme.label-lg;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.trigger-engine == "restic"
+                            ? "Requires `restic` installed on the host, the password env var exported for minewrapd, and the repo initialized once (`restic -r <repo> init`)."
+                            : "Requires `kopia` installed on the host, the password env var exported for minewrapd, and the repo initialized once (`kopia repository create filesystem --path <repo>`).";
+                        color: Theme.on-surface-variant;
+                        font-size: Theme.label-sm;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-8;
+                        VerticalLayout {
+                            spacing: Theme.space-4;
+                            horizontal-stretch: 2;
+                            Text { text: "Repository path / URL"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
+                            M3TextField {
+                                min-width: 120px;
+                                text <=> root.ext-repo;
+                                placeholder-text: "/srv/minecraft/backups/restic-repo";
+                                enabled: !root.ext-saving;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: Theme.space-4;
+                            horizontal-stretch: 1;
+                            Text { text: "Password env var"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
+                            M3TextField {
+                                min-width: 100px;
+                                text <=> root.ext-password-env;
+                                placeholder-text: "MINEWRAP_BACKUP_PASSWORD";
+                                enabled: !root.ext-saving;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            M3Button {
+                                label: root.ext-saving ? "Saving…" : "Save";
+                                variant: "filled";
+                                compact: true;
+                                enabled: !root.ext-saving && root.ext-repo != "" && root.ext-password-env != "";
+                                clicked => { root.save-external(root.ext-repo, root.ext-password-env); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            M3Button {
+                                label: "Clear";
+                                variant: "outlined";
+                                compact: true;
+                                enabled: !root.ext-saving;
+                                clicked => { root.clear-external(); }
+                            }
+                        }
+                    }
+                }
             }
             if root.status-text != "": Text {
                 text: root.status-text;

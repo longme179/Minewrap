@@ -38,3 +38,16 @@ interval_seconds = 600.0
 first_push_delay_seconds = 10.0
 state_change_posts = true
 state_change_debounce_seconds = 30.0
+
+# Optional per-instance backups (built-in `tar_zst` / `tar_gz` need zero extra packages).
+# [instances.backup]
+# enabled = true
+# engine = "tar_zst" # "tar_zst" | "tar_gz" | "restic" | "kopia"
+# mode = "world"     # "world" | "full"
+#
+# Optional deduplicated external engine (`restic` or `kopia` installed on host PATH).
+# Can also be configured directly in the GUI Backups tab.
+# [instances.backup.external]
+# repo = "/srv/minecraft/backups/survival-restic" # local path or restic/kopia repo URL
+# password_env = "MINEWRAP_BACKUP_PASSWORD"       # env var holding the repo password (never plaintext)
+# extra_args = []

@@ -258,6 +258,10 @@ export component App inherits Window {
     in-out property <string> backup-trigger-tag: "";
     in-out property <string> backup-engine-note: "";
     in-out property <bool> backup-engine-available: true;
+    in-out property <string> backup-ext-repo: "";
+    in-out property <string> backup-ext-password-env: "MINEWRAP_BACKUP_PASSWORD";
+    in-out property <bool> backup-ext-open: false;
+    in-out property <bool> backup-ext-saving: false;
     in-out property <bool> backups-busy: false;
     in-out property <bool> backups-loading: false;
     in-out property <string> backups-summary: "";
@@ -352,6 +356,8 @@ export component App inherits Window {
     callback theme-select-font-scale(string);
     callback backup-trigger(string, string, string);
     callback backup-engine-changed(string);
+    callback backup-save-external(string, string);
+    callback backup-clear-external();
     callback backup-prune();
     callback backup-refresh();
     callback backup-toggle-pin(string, bool);
@@ -757,6 +763,10 @@ export component App inherits Window {
                                 trigger-tag <=> root.backup-trigger-tag;
                                 engine-note: root.backup-engine-note;
                                 engine-available: root.backup-engine-available;
+                                ext-repo <=> root.backup-ext-repo;
+                                ext-password-env <=> root.backup-ext-password-env;
+                                ext-open <=> root.backup-ext-open;
+                                ext-saving: root.backup-ext-saving;
                                 busy: root.backups-busy;
                                 loading: root.backups-loading;
                                 summary: root.backups-summary;
@@ -780,6 +790,8 @@ export component App inherits Window {
                                 manifest-mods: root.backup-manifest-mods;
                                 trigger-backup(m, e, t) => { root.backup-trigger(m, e, t); }
                                 engine-changed(e) => { root.backup-engine-changed(e); }
+                                save-external(r, p) => { root.backup-save-external(r, p); }
+                                clear-external => { root.backup-clear-external(); }
                                 prune-backups => { root.backup-prune(); }
                                 refresh-backups => { root.backup-refresh(); }
                                 toggle-pin(id, pinned) => { root.backup-toggle-pin(id, pinned); }
