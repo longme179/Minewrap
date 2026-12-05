@@ -258,8 +258,11 @@ impl BackupManager {
         if let Some(cfg) = self.mgr.config_of(instance_id) {
             if matches!(record.engine, BackupEngine::Restic | BackupEngine::Kopia) {
                 if let Some(ext) = &cfg.backup.external {
+                    let data_dir = self.mgr.data_dir();
                     if let Err(e) = delete_external_snapshot(
                         record.engine,
+                        &data_dir,
+                        instance_id,
                         ext,
                         &record.sha256,
                         &PathBuf::from(&cfg.work_dir),
@@ -328,8 +331,11 @@ impl BackupManager {
             BackupEngine::Restic | BackupEngine::Kopia
         ) {
             if let Some(ext) = &cfg.backup.external {
+                let data_dir = self.mgr.data_dir();
                 let _ = run_external_prune(
                     cfg.backup.engine,
+                    &data_dir,
+                    instance_id,
                     ext,
                     &cfg.backup.retention,
                     &PathBuf::from(&cfg.work_dir),
@@ -710,8 +716,10 @@ impl BackupManager {
                 None
             };
 
+            let data_dir = self.mgr.data_dir();
             let res = run_external_backup(
                 engine,
+                &data_dir,
                 ext,
                 instance_id,
                 &work_dir,
@@ -769,8 +777,16 @@ impl BackupManager {
         }
         if matches!(engine, BackupEngine::Restic | BackupEngine::Kopia) {
             if let Some(ext) = &backup_cfg.external {
-                if let Err(e) =
-                    run_external_prune(engine, ext, &backup_cfg.retention, &work_dir).await
+                let data_dir = self.mgr.data_dir();
+                if let Err(e) = run_external_prune(
+                    engine,
+                    &data_dir,
+                    instance_id,
+                    ext,
+                    &backup_cfg.retention,
+                    &work_dir,
+                )
+                .await
                 {
                     eprintln!("minewrapd: post-backup external prune failed for {instance_id}: {e}");
                 }
@@ -1032,8 +1048,11 @@ impl BackupManager {
                     record.engine
                 )
             })?;
+            let data_dir = self.mgr.data_dir();
             run_external_restore(
                 record.engine,
+                &data_dir,
+                instance_id,
                 ext,
                 &record.sha256,
                 &work_dir,

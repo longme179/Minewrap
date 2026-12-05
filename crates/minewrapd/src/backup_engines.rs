@@ -3,14 +3,17 @@
 //! Invokes `restic` / `kopia` via `tokio::process::Command::new` with
 //! structured arguments (never a shell) and passes repository passwords via
 //! child-process environment variables (`RESTIC_PASSWORD` / `KOPIA_PASSWORD`)
-//! read from `ExternalEngineConfig::password_env`.
+//! resolved from `ExternalEngineConfig::password_env` or `<data_dir>/secrets/`.
 
 use std::path::Path;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use minewrap_core::backup::{BackupEngineStatus, BackupRecord, BackupTrigger, RestoreScope};
+use minewrap_core::backup::{
+    BackupEngineStatus, BackupRecord, BackupTrigger, RestoreScope, has_external_password,
+    resolve_external_password,
+};
 use minewrap_core::config::{
     BackupConfig, BackupEngine, BackupMode, ExternalEngineConfig, RetentionConfig,
 };
@@ -120,6 +123,37 @@ fn kopia_config_flag(repo: &str, extra_args: &[String]) -> Option<String> {
     } else {
         Some(format!("--config-file={trimmed}"))
     }
+}
+
+/// Resolve the `--config-file=...` target for Kopia: if `ext.repo` is already a
+/// `.config`/`.json` file, use it directly; if it is a filesystem repository path,
+/// store the Kopia client config under `<data_dir>/secrets/kopia-<instance_id>.config`.
+fn kopia_effective_repo_arg(
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+) -> Option<String> {
+    let trimmed = ext.repo.trim();
+    if trimmed.is_empty() || ext.extra_args.iter().any(|a| a.starts_with("--config-file")) {
+        None
+    } else if trimmed.ends_with(".config") || trimmed.ends_with(".json") {
+        Some(trimmed.to_string())
+    } else {
+        Some(
+            data_dir
+                .join("secrets")
+                .join(format!("kopia-{instance_id}.config"))
+                .to_string_lossy()
+                .to_string(),
+        )
+    }
+}
+
+fn is_local_repo_path(repo: &str) -> bool {
+    let lower = repo.trim().to_ascii_lowercase();
+    !["s3:", "sftp:", "rest:", "b2:", "azure:", "gs:", "rclone:", "swift:", "http:", "https:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Build structured CLI arguments for `kopia snapshot create --json`.
@@ -288,15 +322,11 @@ pub fn parse_kopia_snapshot_json(stdout: &str) -> Result<ExternalBackupSummary, 
     })
 }
 
-fn read_password_env(password_env: &str) -> Result<String, String> {
-    std::env::var(password_env)
-        .map_err(|_| format!("missing external engine password env {password_env}"))
-}
-
 /// Execute a `restic` or `kopia` backup and return a `BackupRecord`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_external_backup(
     engine: BackupEngine,
+    data_dir: &Path,
     ext: &ExternalEngineConfig,
     instance_id: &str,
     work_dir: &Path,
@@ -310,7 +340,7 @@ pub async fn run_external_backup(
     world_names: Vec<String>,
     duration_start: std::time::Instant,
 ) -> Result<BackupRecord, String> {
-    let password = read_password_env(&ext.password_env)?;
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
 
     let summary = match engine {
         BackupEngine::Restic => {
@@ -336,6 +366,7 @@ pub async fn run_external_backup(
             parse_restic_backup_json(&stdout)?
         }
         BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
             let source_dir = if mode == BackupMode::World && world_names.len() == 1 {
                 work_dir.join(&world_names[0])
             } else {
@@ -347,7 +378,10 @@ pub async fn run_external_backup(
                     "set".to_string(),
                     source_dir.to_string_lossy().to_string(),
                 ];
-                if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+                if let Some(flag) = kopia_cfg
+                    .as_deref()
+                    .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+                {
                     pol_args.push(flag);
                 }
                 for glob in exclude_globs {
@@ -369,7 +403,7 @@ pub async fn run_external_backup(
                 }
             }
             let args = build_kopia_backup_args(
-                Some(&ext.repo),
+                kopia_cfg.as_deref(),
                 &source_dir,
                 tag.as_deref(),
                 &ext.extra_args,
@@ -418,13 +452,15 @@ pub async fn run_external_backup(
 /// Restore a snapshot from `restic` or `kopia` into `target_dir`.
 pub async fn run_external_restore(
     engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
     ext: &ExternalEngineConfig,
     snapshot_id: &str,
     target_dir: &Path,
     scope: &RestoreScope,
     world_names: &[String],
 ) -> Result<(), String> {
-    let password = read_password_env(&ext.password_env)?;
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
     match engine {
         BackupEngine::Restic => {
             let args = build_restic_restore_args(
@@ -447,8 +483,9 @@ pub async fn run_external_restore(
             Ok(())
         }
         BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
             let cmds = build_kopia_restore_args(
-                Some(&ext.repo),
+                kopia_cfg.as_deref(),
                 snapshot_id,
                 target_dir,
                 scope,
@@ -476,11 +513,13 @@ pub async fn run_external_restore(
 /// Run retention forget/prune on `restic` or `kopia`.
 pub async fn run_external_prune(
     engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
     ext: &ExternalEngineConfig,
     retention: &RetentionConfig,
     work_dir: &Path,
 ) -> Result<(), String> {
-    let password = read_password_env(&ext.password_env)?;
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
     match engine {
         BackupEngine::Restic => {
             let args = build_restic_forget_args(&ext.repo, retention);
@@ -497,6 +536,7 @@ pub async fn run_external_prune(
             Ok(())
         }
         BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
             let mut args = vec![
                 "policy".to_string(),
                 "set".to_string(),
@@ -508,7 +548,10 @@ pub async fn run_external_prune(
                 "--keep-weekly".to_string(),
                 retention.keep_weekly.to_string(),
             ];
-            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+            if let Some(flag) = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+            {
                 args.push(flag);
             }
             let out = tokio::process::Command::new("kopia")
@@ -527,7 +570,10 @@ pub async fn run_external_prune(
                 "run".to_string(),
                 "--full".to_string(),
             ];
-            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+            if let Some(flag) = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+            {
                 maint_args.push(flag);
             }
             let maint_out = tokio::process::Command::new("kopia")
@@ -552,10 +598,12 @@ pub async fn run_external_prune(
 /// Verify an external snapshot/repository (`restic check` / `kopia snapshot verify`).
 pub async fn verify_external_snapshot(
     engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
     ext: &ExternalEngineConfig,
     snapshot_id: &str,
 ) -> Result<(), String> {
-    let password = read_password_env(&ext.password_env)?;
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
     match engine {
         BackupEngine::Restic => {
             let args = vec![
@@ -576,12 +624,16 @@ pub async fn verify_external_snapshot(
             Ok(())
         }
         BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
             let mut args = vec![
                 "snapshot".to_string(),
                 "verify".to_string(),
                 format!("--snapshot-id={snapshot_id}"),
             ];
-            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+            if let Some(flag) = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+            {
                 args.push(flag);
             }
             let out = tokio::process::Command::new("kopia")
@@ -603,11 +655,13 @@ pub async fn verify_external_snapshot(
 /// Delete an individual external snapshot (`restic forget <id> --prune` / `kopia snapshot delete`).
 pub async fn delete_external_snapshot(
     engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
     ext: &ExternalEngineConfig,
     snapshot_id: &str,
     _work_dir: &Path,
 ) -> Result<(), String> {
-    let password = read_password_env(&ext.password_env)?;
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
     match engine {
         BackupEngine::Restic => {
             let args = vec![
@@ -630,13 +684,17 @@ pub async fn delete_external_snapshot(
             Ok(())
         }
         BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
             let mut args = vec![
                 "snapshot".to_string(),
                 "delete".to_string(),
                 snapshot_id.to_string(),
                 "--delete".to_string(),
             ];
-            if let Some(flag) = kopia_config_flag(&ext.repo, &ext.extra_args) {
+            if let Some(flag) = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+            {
                 args.push(flag);
             }
             let out = tokio::process::Command::new("kopia")
@@ -653,6 +711,175 @@ pub async fn delete_external_snapshot(
                 ));
             }
             Ok(())
+        }
+        other => Err(format!("{other:?} is not an external snapshot engine")),
+    }
+}
+
+/// Verify connectivity (and password) to an existing external repository, or
+/// initialize a new local repository when none exists yet.
+pub async fn init_or_verify_external_repo(
+    engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+) -> Result<String, String> {
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
+    match engine {
+        BackupEngine::Restic => {
+            let check = tokio::process::Command::new("restic")
+                .args(["-r", &ext.repo, "cat", "config"])
+                .env("RESTIC_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn restic: {e}"))?;
+            if check.status.success() {
+                return Ok("Connected to existing restic repository.".to_string());
+            }
+            let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("wrong password")
+                || lower.contains("no key found")
+                || lower.contains("ciphertext verification failed")
+            {
+                return Err(format!(
+                    "Wrong password for existing restic repository: {stderr}"
+                ));
+            }
+            if is_local_repo_path(&ext.repo) {
+                std::fs::create_dir_all(&ext.repo)
+                    .map_err(|e| format!("create restic repository directory: {e}"))?;
+                let init = tokio::process::Command::new("restic")
+                    .args(["-r", &ext.repo, "init"])
+                    .env("RESTIC_PASSWORD", &password)
+                    .output()
+                    .await
+                    .map_err(|e| format!("spawn restic init: {e}"))?;
+                if init.status.success() {
+                    return Ok("Initialized new restic repository and ready to back up.".to_string());
+                }
+                let init_err = String::from_utf8_lossy(&init.stderr).trim().to_string();
+                return Err(format!("restic init failed ({}): {init_err}", init.status));
+            }
+            Err(format!(
+                "restic repository check failed ({}): {stderr}",
+                check.status
+            ))
+        }
+        BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
+            let cfg_flag = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args));
+
+            let mut status_args = vec!["repository".to_string(), "status".to_string()];
+            if let Some(flag) = &cfg_flag {
+                status_args.push(flag.clone());
+            }
+            let status_out = tokio::process::Command::new("kopia")
+                .args(&status_args)
+                .env("KOPIA_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn kopia repository status: {e}"))?;
+            if status_out.status.success() {
+                return Ok("Connected to existing kopia repository.".to_string());
+            }
+
+            let status_err = String::from_utf8_lossy(&status_out.stderr)
+                .trim()
+                .to_string();
+            let status_lower = status_err.to_ascii_lowercase();
+            if status_lower.contains("wrong password")
+                || status_lower.contains("invalid password")
+                || status_lower.contains("message authentication failed")
+            {
+                return Err(format!(
+                    "Wrong password for existing kopia repository: {status_err}"
+                ));
+            }
+
+            let repo_trimmed = ext.repo.trim();
+            if is_local_repo_path(repo_trimmed)
+                && !repo_trimmed.ends_with(".config")
+                && !repo_trimmed.ends_with(".json")
+            {
+                std::fs::create_dir_all(repo_trimmed)
+                    .map_err(|e| format!("create kopia repository directory: {e}"))?;
+                if let Some(cfg_path) = kopia_cfg.as_deref() {
+                    if let Some(parent) = Path::new(cfg_path).parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create kopia config directory: {e}"))?;
+                    }
+                }
+
+                let mut connect_args = vec![
+                    "repository".to_string(),
+                    "connect".to_string(),
+                    "filesystem".to_string(),
+                    "--path".to_string(),
+                    repo_trimmed.to_string(),
+                ];
+                if let Some(flag) = &cfg_flag {
+                    connect_args.push(flag.clone());
+                }
+                let connect_out = tokio::process::Command::new("kopia")
+                    .args(&connect_args)
+                    .env("KOPIA_PASSWORD", &password)
+                    .output()
+                    .await
+                    .map_err(|e| format!("spawn kopia repository connect: {e}"))?;
+                if connect_out.status.success() {
+                    return Ok("Connected to existing kopia repository.".to_string());
+                }
+
+                let connect_err = String::from_utf8_lossy(&connect_out.stderr)
+                    .trim()
+                    .to_string();
+                let connect_lower = connect_err.to_ascii_lowercase();
+                if connect_lower.contains("wrong password")
+                    || connect_lower.contains("invalid password")
+                    || connect_lower.contains("message authentication failed")
+                {
+                    return Err(format!(
+                        "Wrong password for existing kopia repository: {connect_err}"
+                    ));
+                }
+
+                let mut create_args = vec![
+                    "repository".to_string(),
+                    "create".to_string(),
+                    "filesystem".to_string(),
+                    "--path".to_string(),
+                    repo_trimmed.to_string(),
+                ];
+                if let Some(flag) = &cfg_flag {
+                    create_args.push(flag.clone());
+                }
+                let create_out = tokio::process::Command::new("kopia")
+                    .args(&create_args)
+                    .env("KOPIA_PASSWORD", &password)
+                    .output()
+                    .await
+                    .map_err(|e| format!("spawn kopia repository create: {e}"))?;
+                if create_out.status.success() {
+                    return Ok(
+                        "Initialized new kopia repository and ready to back up.".to_string()
+                    );
+                }
+                let create_err = String::from_utf8_lossy(&create_out.stderr)
+                    .trim()
+                    .to_string();
+                return Err(format!(
+                    "kopia repository create failed ({}): {create_err}",
+                    create_out.status
+                ));
+            }
+
+            Err(format!(
+                "kopia repository status failed ({}): {status_err}",
+                status_out.status
+            ))
         }
         other => Err(format!("{other:?} is not an external snapshot engine")),
     }
@@ -677,17 +904,26 @@ fn external_engine_status(
     name: &str,
     engine: BackupEngine,
     version_arg: &str,
+    data_dir: &Path,
+    instance_id: &str,
     cfg: &BackupConfig,
 ) -> BackupEngineStatus {
     let (installed, version) = probe_external_binary(name, version_arg);
     let configured = cfg.external.is_some()
         && (cfg.engine == engine
             || matches!(cfg.engine, BackupEngine::TarZst | BackupEngine::TarGz));
-    let available = installed && configured;
+    let has_password = cfg
+        .external
+        .as_ref()
+        .is_some_and(|e| has_external_password(data_dir, instance_id, e));
+    let available = installed && configured && has_password;
     let detail = if !installed {
         format!("Not installed on host PATH — install {name} package")
     } else if !configured {
         "Installed, but [instances.backup.external] is not configured".to_string()
+    } else if !has_password {
+        "Repository configured, but password is not set — enter it in External Engine Setup"
+            .to_string()
     } else if let Some(ver) = version {
         format!("Ready ({ver})")
     } else {
@@ -698,19 +934,25 @@ fn external_engine_status(
         built_in: false,
         installed,
         configured,
+        has_password,
         available,
         detail,
     }
 }
 
 /// Detect availability and configuration readiness for all backup engines.
-pub fn detect_engine_statuses(cfg: &BackupConfig) -> Vec<BackupEngineStatus> {
+pub fn detect_engine_statuses(
+    data_dir: &Path,
+    instance_id: &str,
+    cfg: &BackupConfig,
+) -> Vec<BackupEngineStatus> {
     vec![
         BackupEngineStatus {
             engine: "tar_zst".to_string(),
             built_in: true,
             installed: true,
             configured: true,
+            has_password: true,
             available: true,
             detail: "Built-in pure Rust (no extra packages)".to_string(),
         },
@@ -719,11 +961,26 @@ pub fn detect_engine_statuses(cfg: &BackupConfig) -> Vec<BackupEngineStatus> {
             built_in: true,
             installed: true,
             configured: true,
+            has_password: true,
             available: true,
             detail: "Built-in pure Rust (no extra packages)".to_string(),
         },
-        external_engine_status("restic", BackupEngine::Restic, "version", cfg),
-        external_engine_status("kopia", BackupEngine::Kopia, "--version", cfg),
+        external_engine_status(
+            "restic",
+            BackupEngine::Restic,
+            "version",
+            data_dir,
+            instance_id,
+            cfg,
+        ),
+        external_engine_status(
+            "kopia",
+            BackupEngine::Kopia,
+            "--version",
+            data_dir,
+            instance_id,
+            cfg,
+        ),
     ]
 }
 
@@ -733,8 +990,12 @@ mod tests {
 
     #[test]
     fn detect_engine_statuses_reports_built_in_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("minewrapd-eng-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
         let mut cfg = BackupConfig::default();
-        let statuses = detect_engine_statuses(&cfg);
+        let statuses = detect_engine_statuses(&dir, "srv", &cfg);
         assert_eq!(statuses.len(), 4);
 
         for name in ["tar_zst", "tar_gz"] {
@@ -742,6 +1003,7 @@ mod tests {
             assert!(st.built_in);
             assert!(st.installed);
             assert!(st.configured);
+            assert!(st.has_password);
             assert!(st.available);
             assert_eq!(st.detail, "Built-in pure Rust (no extra packages)");
         }
@@ -750,17 +1012,26 @@ mod tests {
             let st = statuses.iter().find(|s| s.engine == name).unwrap();
             assert!(!st.built_in);
             assert!(!st.configured);
+            assert!(!st.has_password);
             assert!(!st.available);
         }
 
-        // When external is configured for restic, restic is configured while kopia is not.
+        // When external is configured for restic without a password, has_password=false and available=false.
         cfg.engine = BackupEngine::Restic;
         cfg.external = Some(ExternalEngineConfig {
             repo: "/tmp/restic-repo".to_string(),
-            password_env: "RESTIC_PASSWORD".to_string(),
+            password_env: "MINEWRAP_NONEXISTENT_PW_ENV_FOR_TEST".to_string(),
             extra_args: Vec::new(),
         });
-        let configured_statuses = detect_engine_statuses(&cfg);
+        let no_pw_statuses = detect_engine_statuses(&dir, "srv", &cfg);
+        let restic_no_pw = no_pw_statuses.iter().find(|s| s.engine == "restic").unwrap();
+        assert!(restic_no_pw.configured);
+        assert!(!restic_no_pw.has_password);
+        assert!(!restic_no_pw.available);
+
+        // Once the 0600 password file is written, has_password=true and available == installed.
+        minewrap_core::backup::write_external_password(&dir, "srv", "super-secret").unwrap();
+        let configured_statuses = detect_engine_statuses(&dir, "srv", &cfg);
         let restic = configured_statuses
             .iter()
             .find(|s| s.engine == "restic")
@@ -770,6 +1041,7 @@ mod tests {
             .find(|s| s.engine == "kopia")
             .unwrap();
         assert!(restic.configured);
+        assert!(restic.has_password);
         assert_eq!(restic.available, restic.installed);
         assert!(!kopia.configured);
         assert!(!kopia.available);
@@ -778,5 +1050,7 @@ mod tests {
         let json = serde_json::to_string(&configured_statuses).unwrap();
         let decoded: Vec<BackupEngineStatus> = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, configured_statuses);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -406,6 +406,8 @@ pub struct BackupEngineStatus {
     pub built_in: bool,
     pub installed: bool,
     pub configured: bool,
+    #[serde(default)]
+    pub has_password: bool,
     pub available: bool,
     pub detail: String,
 }
@@ -475,6 +477,29 @@ pub struct VerifyBackupResponse {
     pub detail: Option<String>,
 }
 
+/// `POST /api/v1/instances/{id}/backups/external/setup` request body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetupExternalBackupRequest {
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// `POST /api/v1/instances/{id}/backups/external/setup` response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupExternalBackupResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub engines: Vec<BackupEngineStatus>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +562,7 @@ mod tests {
                 built_in: true,
                 installed: true,
                 configured: true,
+                has_password: true,
                 available: true,
                 detail: "Built-in pure Rust (no extra packages)".into(),
             }],

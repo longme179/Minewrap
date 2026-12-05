@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use minewrap_remote::types::{
     BackupEngineStatus, BackupProgressDto, BackupRecordDto, HealthResponse, InstanceSummaryDto,
-    LogLineDto,
+    LogLineDto, SetupExternalBackupRequest,
 };
 use minewrap_gui::config_view::{
     DiscordForm, RAM_MIN_MB, SettingsForm, WizardForm, config_save_error_text,
@@ -101,9 +101,7 @@ struct State {
     backups: Vec<BackupRecordDto>,
     /// Cached backup engine availability for the selected instance.
     backup_engines: Vec<BackupEngineStatus>,
-    /// Cached `backup` JSON object from `GET .../config` for external engine edits.
-    backup_cfg_raw: Option<serde_json::Value>,
-    /// True while saving `[instances.backup.external]` via `PUT .../config`.
+    /// True while saving/connecting external backup engine via `POST .../backups/external/setup`.
     backup_ext_saving: bool,
     /// Instance captured when opening a backup confirmation dialog (delete/prune).
     confirm_instance: Option<String>,
@@ -657,10 +655,10 @@ fn update_backups_daemon_support(ui: &App, state: &State) {
 fn load_backups(ui: &App, state: &mut State, node_id: &str, id: &str) {
     state.backups.clear();
     state.backup_engines.clear();
-    state.backup_cfg_raw = None;
     state.backup_ext_saving = false;
     apply_backup_engine_status(ui, &state.backup_engines);
     ui.set_backup_ext_saving(false);
+    ui.set_backup_ext_password("".into());
     ui.set_backups(ModelRc::new(VecModel::from(Vec::<BackupRow>::new())));
     ui.set_backups_selected_id("".into());
     ui.set_backups_summary("".into());
@@ -793,12 +791,15 @@ fn apply_backup_engine_status(ui: &App, engines: &[BackupEngineStatus]) {
     if let Some(status) = engines.iter().find(|e| e.engine == selected) {
         ui.set_backup_engine_available(status.available);
         ui.set_backup_engine_note(status.detail.clone().into());
+        ui.set_backup_ext_has_password(status.has_password);
     } else if selected == "tar_zst" || selected == "tar_gz" {
         ui.set_backup_engine_available(true);
         ui.set_backup_engine_note("Ready (built-in, zero external dependencies)".into());
+        ui.set_backup_ext_has_password(false);
     } else {
         ui.set_backup_engine_available(true);
         ui.set_backup_engine_note("".into());
+        ui.set_backup_ext_has_password(false);
     }
 }
 
@@ -1260,7 +1261,6 @@ fn main() -> Result<(), slint::PlatformError> {
         mods_filter: String::new(),
         backups: Vec::new(),
         backup_engines: Vec::new(),
-        backup_cfg_raw: None,
         backup_ext_saving: false,
         confirm_instance: None,
         backup_delete_force: false,
@@ -1957,32 +1957,32 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui_weak.clone();
-        ui.on_backup_save_external(move |repo, pw_env| {
+        ui.on_backup_save_external(move |repo, password| {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
             let Some((node, instance)) = selection(&st) else { return };
-            let mut backup_obj = st
-                .backup_cfg_raw
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(map) = backup_obj.as_object_mut() {
-                map.insert(
-                    "external".into(),
-                    serde_json::json!({
-                        "repo": repo.trim(),
-                        "password_env": pw_env.trim(),
-                    }),
-                );
-            }
+            let engine = ui.get_backup_trigger_engine().to_string();
+            let pw = if password.is_empty() {
+                None
+            } else {
+                Some(password.to_string())
+            };
+            let req = SetupExternalBackupRequest {
+                engine,
+                repo: Some(repo.trim().to_string()),
+                password: pw,
+                password_env: None,
+                clear: false,
+            };
             st.backup_ext_saving = true;
             ui.set_backup_ext_saving(true);
             ui.set_backups_error("".into());
             st.cmd_tx
-                .send(Cmd::UpdateConfig(
+                .send(Cmd::SetupExternalBackup {
                     node,
                     instance,
-                    serde_json::json!({ "backup": backup_obj }),
-                ))
+                    req,
+                })
                 .ok();
         });
     }
@@ -1993,23 +1993,24 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
             let Some((node, instance)) = selection(&st) else { return };
-            let mut backup_obj = st
-                .backup_cfg_raw
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(map) = backup_obj.as_object_mut() {
-                map.remove("external");
-            }
+            let req = SetupExternalBackupRequest {
+                engine: ui.get_backup_trigger_engine().to_string(),
+                repo: None,
+                password: None,
+                password_env: None,
+                clear: true,
+            };
             st.backup_ext_saving = true;
             ui.set_backup_ext_saving(true);
             ui.set_backups_error("".into());
             ui.set_backup_ext_repo("".into());
+            ui.set_backup_ext_password("".into());
             st.cmd_tx
-                .send(Cmd::UpdateConfig(
+                .send(Cmd::SetupExternalBackup {
                     node,
                     instance,
-                    serde_json::json!({ "backup": backup_obj }),
-                ))
+                    req,
+                })
                 .ok();
         });
     }
@@ -2533,25 +2534,12 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             "backups" => {
                                 if let Some(b) = value.get("backup") {
-                                    st.backup_cfg_raw = Some(b.clone());
-                                    if let Some(ext) = b.get("external") {
-                                        let repo = ext
-                                            .get("repo")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        let pw = ext
-                                            .get("password_env")
-                                            .and_then(|v| v.as_str())
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or("MINEWRAP_BACKUP_PASSWORD");
-                                        ui.set_backup_ext_repo(repo.into());
-                                        ui.set_backup_ext_password_env(pw.into());
-                                    } else {
-                                        ui.set_backup_ext_repo("".into());
-                                        ui.set_backup_ext_password_env(
-                                            "MINEWRAP_BACKUP_PASSWORD".into(),
-                                        );
-                                    }
+                                    let repo = b
+                                        .get("external")
+                                        .and_then(|ext| ext.get("repo"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    ui.set_backup_ext_repo(repo.into());
                                 }
                             }
                             _ => apply_settings(&ui, &mut st, &value),
@@ -2575,15 +2563,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     UiMsg::ConfigSaved(Ok(())) => {
-                        if st.backup_ext_saving {
-                            st.backup_ext_saving = false;
-                            ui.set_backup_ext_saving(false);
-                            ui.set_backup_ext_open(false);
-                            ui.set_backups_status("Saved [instances.backup.external].".into());
-                            if let Some((node, id)) = selection(&st) {
-                                load_backups(&ui, &mut st, &node, &id);
-                            }
-                        } else if !ui.get_settings_wrapper_supported()
+                        if !ui.get_settings_wrapper_supported()
                             && !ui.get_settings_java_wrapper().trim().is_empty()
                         {
                             st.settings_dirty = true;
@@ -2603,14 +2583,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     UiMsg::ConfigSaved(Err(e)) => {
-                        if st.backup_ext_saving {
-                            st.backup_ext_saving = false;
-                            ui.set_backup_ext_saving(false);
-                            ui.set_backups_error(e.into());
-                        } else {
-                            ui.set_settings_error(config_save_error_text(&e).into());
-                            ui.set_settings_loading(false);
-                        }
+                        ui.set_settings_error(config_save_error_text(&e).into());
+                        ui.set_settings_loading(false);
                     }
                     UiMsg::PropertiesFetched(Ok(value)) => {
                         let text = value
@@ -2793,6 +2767,28 @@ fn main() -> Result<(), slint::PlatformError> {
                                 } else {
                                     clear_backup_progress(&ui);
                                 }
+                            }
+                            Err(e) => {
+                                ui.set_backups_error(e.into());
+                            }
+                        }
+                    }
+                    UiMsg::BackupExternalSetup((node_id, instance_id), result) => {
+                        if selection(&st).as_ref() != Some(&(node_id.clone(), instance_id.clone()))
+                        {
+                            continue;
+                        }
+                        st.backup_ext_saving = false;
+                        ui.set_backup_ext_saving(false);
+                        match result {
+                            Ok(resp) => {
+                                ui.set_backup_ext_password("".into());
+                                st.backup_engines = resp.engines;
+                                apply_backup_engine_status(&ui, &st.backup_engines);
+                                ui.set_backup_ext_open(false);
+                                ui.set_backups_error("".into());
+                                ui.set_backups_status(resp.message.into());
+                                st.cmd_tx.send(Cmd::ListBackups(node_id, instance_id)).ok();
                             }
                             Err(e) => {
                                 ui.set_backups_error(e.into());

@@ -65,6 +65,10 @@ pub fn create_router(manager: Arc<InstanceManager>, auth: TokenAuth) -> Router {
         )
         .route("/api/v1/instances/{id}/backups/prune", post(prune_backups))
         .route(
+            "/api/v1/instances/{id}/backups/external/setup",
+            post(setup_external_backup),
+        )
+        .route(
             "/api/v1/instances/{id}/backups/{bid}",
             get(get_backup_manifest)
                 .patch(patch_backup)
@@ -844,7 +848,11 @@ async fn list_backups(
         Ok(records) => {
             let total_bytes: u64 = records.iter().map(|r| r.size_bytes).sum();
             let active_job = bm.active_job(&id);
-            let engines = crate::backup_engines::detect_engine_statuses(&cfg.backup);
+            let engines = crate::backup_engines::detect_engine_statuses(
+                &mgr.data_dir(),
+                &id,
+                &cfg.backup,
+            );
             Json(json!({
                 "records": records,
                 "active_job": active_job,
@@ -1248,6 +1256,244 @@ async fn prune_backups(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SetupExternalBackupBody {
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    password_env: Option<String>,
+    #[serde(default)]
+    clear: bool,
+}
+
+async fn setup_external_backup(
+    axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
+        Arc<InstanceManager>,
+        TokenAuth,
+    )>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(body): Json<SetupExternalBackupBody>,
+) -> impl axum::response::IntoResponse {
+    if let Err(e) = check_auth(&auth, &headers) {
+        return e.into_response();
+    }
+    let Some(cfg) = mgr.config_of(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": format!("unknown instance: {id}")})),
+        )
+            .into_response();
+    };
+    let data_dir = mgr.data_dir();
+
+    if body.clear {
+        let mut backup_val = match serde_json::to_value(&cfg.backup) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"detail": e.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+        if let Some(obj) = backup_val.as_object_mut() {
+            obj.insert("external".to_string(), serde_json::Value::Null);
+            if matches!(
+                cfg.backup.engine,
+                minewrap_core::config::BackupEngine::Restic
+                    | minewrap_core::config::BackupEngine::Kopia
+            ) {
+                obj.insert("engine".to_string(), serde_json::json!("tar_zst"));
+            }
+        }
+        if let Err(e) = mgr.patch_instance(&id, json!({ "backup": backup_val })) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": e})),
+            )
+                .into_response();
+        }
+        if let Err(e) = minewrap_core::backup::delete_external_password(&data_dir, &id) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": e})),
+            )
+                .into_response();
+        }
+        let updated_cfg = mgr.config_of(&id).unwrap_or(cfg);
+        let engines = crate::backup_engines::detect_engine_statuses(
+            &data_dir,
+            &id,
+            &updated_cfg.backup,
+        );
+        return Json(json!({
+            "ok": true,
+            "message": "Cleared external backup setup.",
+            "engines": engines,
+        }))
+        .into_response();
+    }
+
+    let engine = match body.engine.trim().to_ascii_lowercase().as_str() {
+        "restic" => minewrap_core::config::BackupEngine::Restic,
+        "kopia" => minewrap_core::config::BackupEngine::Kopia,
+        other => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": format!("invalid external backup engine {other:?}: expected \"restic\" or \"kopia\"")})),
+            )
+                .into_response();
+        }
+    };
+    let repo = body.repo.as_deref().map(str::trim).unwrap_or("").to_string();
+    if repo.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": "repository path or URL must not be empty"})),
+        )
+            .into_response();
+    }
+
+    let pw_path = match minewrap_core::backup::external_password_path(&data_dir, &id) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": e})),
+            )
+                .into_response();
+        }
+    };
+    let prev_pw_existed = pw_path.exists();
+    let prev_pw_bytes = if prev_pw_existed {
+        std::fs::read(&pw_path).ok()
+    } else {
+        None
+    };
+
+    let provided_pw = body.password.as_deref().filter(|p| !p.is_empty());
+    let mut wrote_pw = false;
+    if let Some(pw) = provided_pw {
+        if let Err(e) = minewrap_core::backup::write_external_password(&data_dir, &id, pw) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": e})),
+            )
+                .into_response();
+        }
+        wrote_pw = true;
+    }
+
+    let extra_args = cfg
+        .backup
+        .external
+        .as_ref()
+        .map(|e| e.extra_args.clone())
+        .unwrap_or_default();
+    let password_env = body
+        .password_env
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let ext = minewrap_core::config::ExternalEngineConfig {
+        repo,
+        password_env,
+        extra_args,
+    };
+
+    if !minewrap_core::backup::has_external_password(&data_dir, &id, &ext) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": "Repository password not set — enter a password or set password_env"})),
+        )
+            .into_response();
+    }
+
+    let rollback_pw = || {
+        if wrote_pw {
+            if !prev_pw_existed {
+                let _ = minewrap_core::backup::delete_external_password(&data_dir, &id);
+            } else if let Some(bytes) = &prev_pw_bytes {
+                if let Ok(prev_str) = std::str::from_utf8(bytes) {
+                    let _ = minewrap_core::backup::write_external_password(
+                        &data_dir,
+                        &id,
+                        prev_str,
+                    );
+                }
+            }
+        }
+    };
+
+    let message = match crate::backup_engines::init_or_verify_external_repo(
+        engine, &data_dir, &id, &ext,
+    )
+    .await
+    {
+        Ok(msg) => msg,
+        Err(e) => {
+            rollback_pw();
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": e})),
+            )
+                .into_response();
+        }
+    };
+
+    let mut backup_val = match serde_json::to_value(&cfg.backup) {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_pw();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    if let Some(obj) = backup_val.as_object_mut() {
+        match serde_json::to_value(&ext) {
+            Ok(ext_val) => {
+                obj.insert("external".to_string(), ext_val);
+            }
+            Err(e) => {
+                rollback_pw();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"detail": e.to_string()})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if let Err(e) = mgr.patch_instance(&id, json!({ "backup": backup_val })) {
+        rollback_pw();
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": e})),
+        )
+            .into_response();
+    }
+
+    let updated_cfg = mgr.config_of(&id).unwrap_or(cfg);
+    let engines =
+        crate::backup_engines::detect_engine_statuses(&data_dir, &id, &updated_cfg.backup);
+    Json(json!({
+        "ok": true,
+        "message": message,
+        "engines": engines,
+    }))
+    .into_response()
+}
+
 async fn download_backup(
     axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
         Arc<InstanceManager>,
@@ -1361,7 +1607,13 @@ async fn verify_backup(
             )
                 .into_response();
         };
-        crate::backup_engines::verify_external_snapshot(engine, ext, &manifest.record.sha256)
+        crate::backup_engines::verify_external_snapshot(
+            engine,
+            &mgr.data_dir(),
+            &id,
+            ext,
+            &manifest.record.sha256,
+        )
             .await
             .map_err(|e| {
                 (

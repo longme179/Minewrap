@@ -18,12 +18,12 @@ pub mod manifest;
 pub mod restore;
 pub mod retention;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BackupEngine, BackupMode};
+use crate::config::{BackupEngine, BackupMode, ExternalEngineConfig};
 
 /// Lifecycle phase of an active backup or restore job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +147,8 @@ pub struct BackupEngineStatus {
     pub built_in: bool,
     pub installed: bool,
     pub configured: bool,
+    #[serde(default)]
+    pub has_password: bool,
     pub available: bool,
     pub detail: String,
 }
@@ -227,5 +229,181 @@ impl InProgressMarker {
                 .map_err(|e| format!("remove in_progress marker: {e}"))?;
         }
         Ok(())
+    }
+}
+
+/// Path to an instance's external backup repository password file:
+/// `<data_dir>/secrets/backup-<instance_id>.pw`.
+pub fn external_password_path(data_dir: &Path, instance_id: &str) -> Result<PathBuf, String> {
+    manifest::validate_backup_id(instance_id)?;
+    Ok(data_dir
+        .join("secrets")
+        .join(format!("backup-{instance_id}.pw")))
+}
+
+/// Atomically write an external backup repository password to `<data_dir>/secrets/backup-<instance_id>.pw`
+/// with `0o700` directory permissions and `0o600` file permissions on Unix.
+pub fn write_external_password(
+    data_dir: &Path,
+    instance_id: &str,
+    password: &str,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("repository password must not be empty".to_string());
+    }
+    let path = external_password_path(data_dir, instance_id)?;
+    let secrets_dir = path
+        .parent()
+        .ok_or_else(|| "invalid external password path".to_string())?;
+    std::fs::create_dir_all(secrets_dir)
+        .map_err(|e| format!("create secrets directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(secrets_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod secrets directory: {e}"))?;
+    }
+
+    let tmp_path = secrets_dir.join(format!("backup-{instance_id}.pw.tmp"));
+    let _ = std::fs::remove_file(&tmp_path);
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("open password temp file: {e}"))?;
+        f.write_all(password.as_bytes())
+            .map_err(|e| format!("write password temp file: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, &path).map_err(|e| format!("rename password file: {e}"))?;
+    Ok(())
+}
+
+/// Delete an instance's saved external backup repository password file if present.
+pub fn delete_external_password(data_dir: &Path, instance_id: &str) -> Result<(), String> {
+    let path = external_password_path(data_dir, instance_id)?;
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("remove password file: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Resolve the external backup repository password:
+/// 1. Non-empty `ext.password_env` environment variable if set.
+/// 2. `<data_dir>/secrets/backup-<instance_id>.pw` if present and non-empty.
+/// 3. Clear error prompting setup in the GUI.
+pub fn resolve_external_password(
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+) -> Result<String, String> {
+    let env_name = ext.password_env.trim();
+    if !env_name.is_empty() {
+        if let Ok(val) = std::env::var(env_name) {
+            if !val.is_empty() {
+                return Ok(val);
+            }
+        }
+    }
+    if let Ok(path) = external_password_path(data_dir, instance_id) {
+        if let Ok(val) = std::fs::read_to_string(&path) {
+            if !val.is_empty() {
+                return Ok(val);
+            }
+        }
+    }
+    Err("Repository password not set — enter it in Backups → External Engine Setup".to_string())
+}
+
+/// Whether an external backup repository password is currently resolvable.
+pub fn has_external_password(
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+) -> bool {
+    resolve_external_password(data_dir, instance_id, ext).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_password_0600_round_trip_and_env_fallback() {
+        let dir = std::env::temp_dir().join(format!("minewrap-core-pw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Rejects invalid instance id and empty password.
+        assert!(external_password_path(&dir, "../evil").is_err());
+        assert!(write_external_password(&dir, "srv", "").is_err());
+
+        let ext_no_env = ExternalEngineConfig {
+            repo: "/tmp/repo".to_string(),
+            password_env: String::new(),
+            extra_args: Vec::new(),
+        };
+        assert!(ext_no_env.validate().is_ok());
+        assert!(!has_external_password(&dir, "srv", &ext_no_env));
+        let err = resolve_external_password(&dir, "srv", &ext_no_env).unwrap_err();
+        assert!(err.contains("Repository password not set"));
+
+        // Write 0600 password file and verify permissions + round-trip.
+        write_external_password(&dir, "srv", "secret-pass-123").unwrap();
+        let pw_path = external_password_path(&dir, "srv").unwrap();
+        assert!(pw_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&pw_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(pw_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+        assert!(has_external_password(&dir, "srv", &ext_no_env));
+        assert_eq!(
+            resolve_external_password(&dir, "srv", &ext_no_env).unwrap(),
+            "secret-pass-123"
+        );
+
+        // Non-empty password_env overrides file; unset/empty env falls back to file.
+        let env_name = format!("MINEWRAP_TEST_EXT_PW_{}", std::process::id());
+        let ext_with_env = ExternalEngineConfig {
+            repo: "/tmp/repo".to_string(),
+            password_env: env_name.clone(),
+            extra_args: Vec::new(),
+        };
+        assert_eq!(
+            resolve_external_password(&dir, "srv", &ext_with_env).unwrap(),
+            "secret-pass-123"
+        );
+        unsafe {
+            std::env::set_var(&env_name, "env-override-pw");
+        }
+        assert_eq!(
+            resolve_external_password(&dir, "srv", &ext_with_env).unwrap(),
+            "env-override-pw"
+        );
+        unsafe {
+            std::env::remove_var(&env_name);
+        }
+
+        // Delete removes file and is idempotent.
+        delete_external_password(&dir, "srv").unwrap();
+        delete_external_password(&dir, "srv").unwrap();
+        assert!(!pw_path.exists());
+        assert!(!has_external_password(&dir, "srv", &ext_no_env));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
