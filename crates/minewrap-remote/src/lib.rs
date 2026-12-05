@@ -612,6 +612,29 @@ impl RemoteClient {
         self.json_typed(resp).await
     }
 
+    /// `POST /api/v1/instances/{id}/backups/external/setup` — configure, verify/init, or clear external engine.
+    pub async fn setup_external_backup(
+        &self,
+        instance_id: &str,
+        req: &types::SetupExternalBackupRequest,
+    ) -> Result<types::SetupExternalBackupResponse, MinewrapError> {
+        let eid = encode_path_segment(instance_id);
+        let url = format!(
+            "{}/api/v1/instances/{eid}/backups/external/setup",
+            self.base
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .timeout(std::time::Duration::from_secs(60))
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| MinewrapError::offline(e.to_string()))?;
+        self.json_typed(resp).await
+    }
+
     /// `POST /api/v1/instances/{id}/backups/{backup_id}/verify` — verify archive SHA-256 and stream.
     pub async fn verify_backup(
         &self,

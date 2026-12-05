@@ -68,9 +68,8 @@ cargo run -p minewrapd -- --config examples/minewrap.toml
 
 - **`tar_zst` / `tar_gz` (default):** built-in pure Rust — works out of the box with no extra packages.
 - **`restic` / `kopia` (optional, for heavy modpack worlds):** deduplicated snapshots that save disk space across frequent backups. To use them:
-  1. Install `restic` or `kopia` on the daemon host (e.g. `sudo dnf install restic` / `sudo apt install restic`).
-  2. Set a password environment variable for `minewrapd` (e.g. `export MINEWRAP_BACKUP_PASSWORD="your-strong-password"`) and initialize the repository once (`restic -r /path/to/repo init`, or `kopia repository create filesystem --path /path/to/repo`).
-  3. Select `restic` or `kopia` in the **Backups** tab and enter your **Repository** and **Password env** in the inline **External Engine Setup** panel (or add `[instances.backup.external]` in [`examples/minewrap.toml`](examples/minewrap.toml)).
+  1. Install `restic` or `kopia` on your system (e.g. `sudo dnf install restic` / `sudo apt install restic`).
+  2. Open the **Backups** tab, select `restic` or `kopia`, enter any folder path + password, and click **Save & Connect** — Minewrap stores the password (`0600`) and initializes or connects the repository automatically (no terminal needed). For headless setups, see [`examples/minewrap.toml`](examples/minewrap.toml).
 
 See [`docs/BUILD_APPIMAGE.md`](docs/BUILD_APPIMAGE.md) for full AppImage build prerequisites and steps, and [`docs/remote-access.md`](docs/remote-access.md) for reaching a remote daemon over SSH port-forward.
 

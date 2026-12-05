@@ -46,8 +46,8 @@ state_change_debounce_seconds = 30.0
 # mode = "world"     # "world" | "full"
 #
 # Optional deduplicated external engine (`restic` or `kopia` installed on host PATH).
-# Can also be configured directly in the GUI Backups tab.
+# Recommended: configure in the GUI Backups tab (Save & Connect stores the password at 0600 and initializes the repo automatically).
 # [instances.backup.external]
 # repo = "/srv/minecraft/backups/survival-restic" # local path or restic/kopia repo URL
-# password_env = "MINEWRAP_BACKUP_PASSWORD"       # env var holding the repo password (never plaintext)
+# password_env = "MINEWRAP_BACKUP_PASSWORD"       # optional headless override: env var holding the repo password
 # extra_args = []

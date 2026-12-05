@@ -1,5 +1,13 @@
 # Release notes
 
+## v1.12.4
+
+- **Zero-terminal `restic` / `kopia` setup (`minewrap-core`, `minewrapd`, `minewrap-remote`, `minewrap-gui`).**
+  - Replaced the confusing `Password env var` text box in **Backups → External Engine Setup** with a masked **Repository password** input and a **Save & Connect** action.
+  - Added `POST /api/v1/instances/{id}/backups/external/setup` which saves the password atomically with `0600` permissions under `<data_dir>/secrets/backup-<id>.pw` (never stored in `minewrap.toml`) and automatically connects to an existing repository or initializes a new one (`restic init` / `kopia repository create`) — no terminal or environment variable required.
+  - `ExternalEngineConfig::password_env` is now optional (still supported as an override for headless/systemd setups), and `detect_engine_statuses` now checks `has_password` so engines never report `Ready` when a password is missing.
+  - Simplified `README.md` and `examples/minewrap.toml` external backup instructions.
+
 ## v1.12.3
 
 - **UI Polish (`minewrap-gui`).**

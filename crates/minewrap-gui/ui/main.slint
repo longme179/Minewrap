@@ -259,7 +259,8 @@ export component App inherits Window {
     in-out property <string> backup-engine-note: "";
     in-out property <bool> backup-engine-available: true;
     in-out property <string> backup-ext-repo: "";
-    in-out property <string> backup-ext-password-env: "MINEWRAP_BACKUP_PASSWORD";
+    in-out property <string> backup-ext-password: "";
+    in-out property <bool> backup-ext-has-password: false;
     in-out property <bool> backup-ext-open: false;
     in-out property <bool> backup-ext-saving: false;
     in-out property <bool> backups-busy: false;
@@ -764,7 +765,8 @@ export component App inherits Window {
                                 engine-note: root.backup-engine-note;
                                 engine-available: root.backup-engine-available;
                                 ext-repo <=> root.backup-ext-repo;
-                                ext-password-env <=> root.backup-ext-password-env;
+                                ext-password <=> root.backup-ext-password;
+                                ext-has-password: root.backup-ext-has-password;
                                 ext-open <=> root.backup-ext-open;
                                 ext-saving: root.backup-ext-saving;
                                 busy: root.backups-busy;

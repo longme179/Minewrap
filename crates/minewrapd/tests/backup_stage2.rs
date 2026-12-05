@@ -1010,3 +1010,125 @@ async fn health_capabilities_validation_conflict_verify_config_and_selected_rest
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn external_backup_setup_validation_and_clear() {
+    let root = unique_dir("ext-setup");
+    let data_dir = root.join("data");
+    let backup_dir = root.join("backups");
+    let work_dir = root.join("srv");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let mut cfg = make_daemon_cfg(&data_dir, &backup_dir, "srv1", &work_dir, "/bin/sh");
+    cfg.instances[0].backup.engine = BackupEngine::Restic;
+    cfg.instances[0].backup.external = Some(minewrap_core::config::ExternalEngineConfig {
+        repo: root.join("existing-repo").to_string_lossy().to_string(),
+        password_env: String::new(),
+        extra_args: vec!["--verbose".to_string()],
+    });
+    let cfg_path = root.join("minewrap.toml");
+    cfg.save_to(cfg_path.to_str().unwrap()).unwrap();
+    minewrap_core::backup::write_external_password(&data_dir, "srv1", "initial-pw").unwrap();
+
+    let bus = Arc::new(EventBus::new());
+    let mgr = Arc::new(InstanceManager::load(
+        cfg,
+        bus,
+        Some(cfg_path.to_string_lossy().to_string()),
+    ));
+    let token = "test-ext-setup-token";
+    let auth = TokenAuth::new(token.to_string());
+    let app = create_router(Arc::clone(&mgr), auth);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let setup_url = format!("http://{addr}/api/v1/instances/srv1/backups/external/setup");
+
+    // 1. Unauthenticated -> 401
+    let unauth = http
+        .post(&setup_url)
+        .json(&serde_json::json!({ "engine": "restic", "repo": "/tmp/x", "password": "pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Unknown instance -> 404
+    let missing = http
+        .post(format!(
+            "http://{addr}/api/v1/instances/nope/backups/external/setup"
+        ))
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "engine": "restic", "repo": "/tmp/x", "password": "pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 3. Invalid engine -> 422
+    let bad_engine = http
+        .post(&setup_url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "engine": "tar_zst", "repo": "/tmp/x", "password": "pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_engine.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. Empty repo -> 422
+    let empty_repo = http
+        .post(&setup_url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "engine": "restic", "repo": "   ", "password": "pw" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_repo.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Clear removes backup.external, resets external engine to tar_zst, and deletes .pw file
+    let cleared = http
+        .post(&setup_url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "clear": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
+    let cleared_json: serde_json::Value = cleared.json().await.unwrap();
+    assert_eq!(cleared_json["ok"], true);
+    assert_eq!(cleared_json["message"], "Cleared external backup setup.");
+    let updated = mgr.config_of("srv1").unwrap();
+    assert!(updated.backup.external.is_none());
+    assert_eq!(updated.backup.engine, BackupEngine::TarZst);
+    assert!(
+        !minewrap_core::backup::external_password_path(&data_dir, "srv1")
+            .unwrap()
+            .exists()
+    );
+
+    // 6. Missing password after clear -> 422
+    let no_pw = http
+        .post(&setup_url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "engine": "restic", "repo": "/tmp/some-repo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pw.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let no_pw_json: serde_json::Value = no_pw.json().await.unwrap();
+    assert!(
+        no_pw_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("password")
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

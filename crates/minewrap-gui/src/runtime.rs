@@ -14,8 +14,8 @@ use futures_util::StreamExt;
 use minewrap_remote::types::{
     BackupListResponse, BackupManifestDto, BackupProgressDto, BackupRecordDto,
     DiscordTestResponse, HealthResponse, JavaRuntimeDto, LogLineDto, MinewrapError, ModDto,
-    NodeState, PruneReportDto, RestoreBackupRequest, TriggerBackupRequest, VerifyBackupResponse,
-    LOCAL_NODE_ID,
+    NodeState, PruneReportDto, RestoreBackupRequest, SetupExternalBackupRequest,
+    SetupExternalBackupResponse, TriggerBackupRequest, VerifyBackupResponse, LOCAL_NODE_ID,
 };
 use crate::nodes::{NodeInstances, NodeService};
 use serde_json::Value;
@@ -112,6 +112,12 @@ pub enum Cmd {
         instance: String,
         backup_id: String,
         archive_filename: String,
+    },
+    /// `POST …/backups/external/setup`
+    SetupExternalBackup {
+        node: String,
+        instance: String,
+        req: SetupExternalBackupRequest,
     },
     /// Gracefully stop local `minewrapd` (`SIGTERM`), respawn, and refresh token.
     RestartLocalDaemon,
@@ -217,6 +223,8 @@ pub enum UiMsg {
         backup_id: String,
         result: Result<(PathBuf, u64), String>,
     },
+    /// Result of `POST …/backups/external/setup`.
+    BackupExternalSetup((String, String), Result<SetupExternalBackupResponse, String>),
     /// Live `backup_progress` event from `/events` WS.
     BackupProgress {
         node_id: String,
@@ -1243,6 +1251,27 @@ async fn command_loop(
                         backup_id,
                         result: res,
                     });
+                });
+            }
+            Cmd::SetupExternalBackup {
+                ref node,
+                ref instance,
+                ref req,
+            } => {
+                let svc = svc.clone();
+                let tx = tx.clone();
+                let node = node.clone();
+                let instance = instance.clone();
+                let req = req.clone();
+                tokio::spawn(async move {
+                    let res = with_client_retry(&svc, &node, |c| {
+                        let instance = instance.clone();
+                        let req = req.clone();
+                        async move { c.setup_external_backup(&instance, &req).await }
+                    })
+                    .await
+                    .map_err(|e| format!("setup external backup: {e}"));
+                    let _ = tx.send(UiMsg::BackupExternalSetup((node, instance), res));
                 });
             }
             Cmd::RestartLocalDaemon => {

@@ -28,7 +28,8 @@ export component BackupsView inherits VerticalLayout {
     in property <string> engine-note: "";
     in property <bool> engine-available: true;
     in-out property <string> ext-repo: "";
-    in-out property <string> ext-password-env: "MINEWRAP_BACKUP_PASSWORD";
+    in-out property <string> ext-password: "";
+    in property <bool> ext-has-password: false;
     in-out property <bool> ext-open: false;
     in property <bool> ext-saving: false;
     in property <bool> busy: false;
@@ -307,14 +308,12 @@ export component BackupsView inherits VerticalLayout {
                         font-weight: 600;
                     }
                     Text {
-                        text: root.trigger-engine == "restic"
-                            ? "Requires `restic` installed on the host, the password env var exported for minewrapd, and the repo initialized once (`restic -r <repo> init`)."
-                            : "Requires `kopia` installed on the host, the password env var exported for minewrapd, and the repo initialized once (`kopia repository create filesystem --path <repo>`).";
+                        text: "Choose a folder (or URL) and password. Minewrap saves the password securely (0600) and connects or initializes the repository automatically — no terminal needed.";
                         color: Theme.on-surface-variant;
                         font-size: Theme.label-sm;
                         wrap: word-wrap;
                     }
-                    HorizontalLayout {
+                    if !root.is-compact: HorizontalLayout {
                         spacing: Theme.space-8;
                         VerticalLayout {
                             spacing: Theme.space-4;
@@ -329,23 +328,26 @@ export component BackupsView inherits VerticalLayout {
                         }
                         VerticalLayout {
                             spacing: Theme.space-4;
-                            horizontal-stretch: 1;
-                            Text { text: "Password env var"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
+                            horizontal-stretch: 2;
+                            Text { text: "Repository password"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
                             M3TextField {
-                                min-width: 100px;
-                                text <=> root.ext-password-env;
-                                placeholder-text: "MINEWRAP_BACKUP_PASSWORD";
+                                min-width: 120px;
+                                input-type: InputType.password;
+                                text <=> root.ext-password;
+                                placeholder-text: root.ext-has-password
+                                    ? "Saved (leave blank to keep current password)"
+                                    : "Enter password (new or existing repo)";
                                 enabled: !root.ext-saving;
                             }
                         }
                         VerticalLayout {
                             alignment: end;
                             M3Button {
-                                label: root.ext-saving ? "Saving…" : "Save";
+                                label: root.ext-saving ? "Saving…" : "Save & Connect";
                                 variant: "filled";
                                 compact: true;
-                                enabled: !root.ext-saving && root.ext-repo != "" && root.ext-password-env != "";
-                                clicked => { root.save-external(root.ext-repo, root.ext-password-env); }
+                                enabled: !root.ext-saving && root.ext-repo != "" && (root.ext-password != "" || root.ext-has-password);
+                                clicked => { root.save-external(root.ext-repo, root.ext-password); }
                             }
                         }
                         VerticalLayout {
@@ -357,6 +359,48 @@ export component BackupsView inherits VerticalLayout {
                                 enabled: !root.ext-saving;
                                 clicked => { root.clear-external(); }
                             }
+                        }
+                    }
+                    if root.is-compact: VerticalLayout {
+                        spacing: Theme.space-8;
+                        VerticalLayout {
+                            spacing: Theme.space-4;
+                            Text { text: "Repository path / URL"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
+                            M3TextField {
+                                text <=> root.ext-repo;
+                                placeholder-text: "/srv/minecraft/backups/restic-repo";
+                                enabled: !root.ext-saving;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: Theme.space-4;
+                            Text { text: "Repository password"; color: Theme.on-surface-variant; font-size: Theme.label-sm; }
+                            M3TextField {
+                                input-type: InputType.password;
+                                text <=> root.ext-password;
+                                placeholder-text: root.ext-has-password
+                                    ? "Saved (leave blank to keep current password)"
+                                    : "Enter password (new or existing repo)";
+                                enabled: !root.ext-saving;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-8;
+                            M3Button {
+                                label: root.ext-saving ? "Saving…" : "Save & Connect";
+                                variant: "filled";
+                                compact: true;
+                                enabled: !root.ext-saving && root.ext-repo != "" && (root.ext-password != "" || root.ext-has-password);
+                                clicked => { root.save-external(root.ext-repo, root.ext-password); }
+                            }
+                            M3Button {
+                                label: "Clear";
+                                variant: "outlined";
+                                compact: true;
+                                enabled: !root.ext-saving;
+                                clicked => { root.clear-external(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                     }
                 }

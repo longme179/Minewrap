@@ -460,9 +460,6 @@ impl ExternalEngineConfig {
         if self.repo.trim().is_empty() {
             return Err("backup.external.repo must not be empty".into());
         }
-        if self.password_env.trim().is_empty() {
-            return Err("backup.external.password_env must not be empty".into());
-        }
         for arg in &self.extra_args {
             if arg.trim().is_empty() {
                 return Err("backup.external.extra_args must not contain empty strings".into());
