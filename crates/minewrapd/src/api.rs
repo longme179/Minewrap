@@ -832,22 +832,24 @@ async fn list_backups(
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
     }
-    if mgr.config_of(&id).is_none() {
+    let Some(cfg) = mgr.config_of(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("unknown instance: {id}")})),
         )
             .into_response();
-    }
+    };
     let bm = mgr.backups();
     match bm.list_records(&id) {
         Ok(records) => {
             let total_bytes: u64 = records.iter().map(|r| r.size_bytes).sum();
             let active_job = bm.active_job(&id);
+            let engines = crate::backup_engines::detect_engine_statuses(&cfg.backup);
             Json(json!({
                 "records": records,
                 "active_job": active_job,
                 "total_bytes": total_bytes,
+                "engines": engines,
             }))
             .into_response()
         }

@@ -25,6 +25,8 @@ export component BackupsView inherits VerticalLayout {
     in-out property <string> trigger-mode: "world";
     in-out property <string> trigger-engine: "tar_zst";
     in-out property <string> trigger-tag: "";
+    in property <string> engine-note: "";
+    in property <bool> engine-available: true;
     in property <bool> busy: false;
     in property <bool> loading: false;
     in property <string> summary: "";
@@ -54,6 +56,7 @@ export component BackupsView inherits VerticalLayout {
     in property <[BackupModHashRow]> manifest-mods: [];
 
     callback trigger-backup(string, string, string);
+    callback engine-changed(string);
     callback prune-backups();
     callback refresh-backups();
     callback toggle-pin(string, bool);
@@ -112,6 +115,7 @@ export component BackupsView inherits VerticalLayout {
 
     // ---- Trigger Backup Bar ----
     TonalCard {
+        vertical-stretch: 0;
         VerticalLayout {
             padding: Theme.space-12;
             spacing: Theme.space-8;
@@ -143,6 +147,7 @@ export component BackupsView inherits VerticalLayout {
                         model: ["tar_zst", "tar_gz", "restic", "kopia"];
                         current-value <=> root.trigger-engine;
                         enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
+                        selected(v) => { root.engine-changed(v); }
                     }
                 }
                 VerticalLayout {
@@ -158,7 +163,7 @@ export component BackupsView inherits VerticalLayout {
                         placeholder-text: "e.g. pre-update";
                         enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                         accepted(_) => {
-                            if (root.instance-id != "" && !root.busy && root.daemon-supported) {
+                            if (root.instance-id != "" && !root.busy && root.daemon-supported && root.engine-available) {
                                 root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                             }
                         }
@@ -169,7 +174,7 @@ export component BackupsView inherits VerticalLayout {
                     M3Button {
                         label: "Backup Now";
                         variant: "filled";
-                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
+                        enabled: root.instance-id != "" && !root.busy && root.daemon-supported && root.engine-available;
                         clicked => {
                             root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                         }
@@ -215,6 +220,7 @@ export component BackupsView inherits VerticalLayout {
                             model: ["tar_zst", "tar_gz", "restic", "kopia"];
                             current-value <=> root.trigger-engine;
                             enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
+                            selected(v) => { root.engine-changed(v); }
                         }
                     }
                 }
@@ -229,7 +235,7 @@ export component BackupsView inherits VerticalLayout {
                             placeholder-text: "Tag (optional)";
                             enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
                             accepted(_) => {
-                                if (root.instance-id != "" && !root.busy && root.daemon-supported) {
+                                if (root.instance-id != "" && !root.busy && root.daemon-supported && root.engine-available) {
                                     root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                                 }
                             }
@@ -241,7 +247,7 @@ export component BackupsView inherits VerticalLayout {
                             label: "Backup";
                             variant: "filled";
                             compact: true;
-                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported;
+                            enabled: root.instance-id != "" && !root.busy && root.daemon-supported && root.engine-available;
                             clicked => {
                                 root.trigger-backup(root.trigger-mode, root.trigger-engine, root.trigger-tag);
                             }
@@ -259,6 +265,12 @@ export component BackupsView inherits VerticalLayout {
                     }
                 }
             }
+            if root.engine-note != "": Text {
+                text: root.engine-note;
+                color: root.engine-available ? Theme.on-surface-variant : Theme.status-starting;
+                font-size: Theme.label-sm;
+                wrap: word-wrap;
+            }
             if root.status-text != "": Text {
                 text: root.status-text;
                 color: Theme.on-surface-variant;
@@ -271,6 +283,7 @@ export component BackupsView inherits VerticalLayout {
 
     // ---- Daemon Upgrade Required Card ----
     if !root.daemon-supported: TonalCard {
+        vertical-stretch: 0;
         background: Theme.surface-container-high;
         border-color: Theme.status-starting;
         VerticalLayout {
@@ -321,6 +334,7 @@ export component BackupsView inherits VerticalLayout {
 
     // ---- Live Progress Banner ----
     if root.progress-active: TonalCard {
+        vertical-stretch: 0;
         background: Theme.surface-container-high;
         border-color: Theme.primary;
         VerticalLayout {
@@ -383,10 +397,12 @@ export component BackupsView inherits VerticalLayout {
             ScrollView {
                 horizontal-stretch: 1;
                 VerticalLayout {
+                    alignment: start;
                     spacing: Theme.space-8;
                     padding-right: Theme.space-8;
 
                     if root.instance-id == "": TonalCard {
+                        vertical-stretch: 0;
                         VerticalLayout {
                             padding: Theme.space-24;
                             Text {
@@ -399,6 +415,7 @@ export component BackupsView inherits VerticalLayout {
                     }
 
                     if root.instance-id != "" && root.backups.length == 0 && !root.loading && root.error-text == "" && root.daemon-supported: TonalCard {
+                        vertical-stretch: 0;
                         VerticalLayout {
                             padding: Theme.space-24;
                             spacing: Theme.space-6;
@@ -418,6 +435,7 @@ export component BackupsView inherits VerticalLayout {
                     }
 
                     for b in root.backups: TonalCard {
+                        vertical-stretch: 0;
                         background: root.selected-backup-id == b.id
                             ? Theme.surface-container-high
                             : Theme.surface-container;
@@ -759,6 +777,7 @@ export component BackupsView inherits VerticalLayout {
                         ScrollView {
                             vertical-stretch: 1;
                             VerticalLayout {
+                                alignment: start;
                                 spacing: Theme.space-4;
                                 if root.manifest-mods.length == 0: Text {
                                     text: "No mod/plugin hashes recorded.";
@@ -884,6 +903,7 @@ export component BackupsView inherits VerticalLayout {
                         ScrollView {
                             vertical-stretch: 1;
                             VerticalLayout {
+                                alignment: start;
                                 spacing: Theme.space-4;
                                 if root.manifest-mods.length == 0: Text {
                                     text: "No mod/plugin hashes recorded.";

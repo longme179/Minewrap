@@ -140,6 +140,17 @@ impl BackupManifest {
     }
 }
 
+/// Availability and readiness status of a backup engine (`tar_zst`, `tar_gz`, `restic`, `kopia`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupEngineStatus {
+    pub engine: String,
+    pub built_in: bool,
+    pub installed: bool,
+    pub configured: bool,
+    pub available: bool,
+    pub detail: String,
+}
+
 /// Scope for a restore operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "paths", rename_all = "snake_case")]

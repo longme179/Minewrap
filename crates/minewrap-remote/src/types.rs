@@ -399,6 +399,17 @@ pub struct BackupProgressDto {
     pub error: Option<String>,
 }
 
+/// Availability and readiness status of a backup engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupEngineStatus {
+    pub engine: String,
+    pub built_in: bool,
+    pub installed: bool,
+    pub configured: bool,
+    pub available: bool,
+    pub detail: String,
+}
+
 /// `GET /api/v1/instances/{id}/backups` response body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupListResponse {
@@ -408,6 +419,8 @@ pub struct BackupListResponse {
     pub active_job: Option<BackupProgressDto>,
     #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
+    pub engines: Vec<BackupEngineStatus>,
 }
 
 /// `POST /api/v1/instances/{id}/backups` request body.
@@ -511,5 +524,31 @@ mod tests {
         assert_eq!(v.seq, 7);
         assert_eq!(v.line, "Done");
         assert_eq!(v.ts.timestamp_millis(), 1794401798153);
+    }
+
+    #[test]
+    fn backup_list_response_engines_round_trip() {
+        let resp = BackupListResponse {
+            records: Vec::new(),
+            active_job: None,
+            total_bytes: 0,
+            engines: vec![BackupEngineStatus {
+                engine: "tar_zst".into(),
+                built_in: true,
+                installed: true,
+                configured: true,
+                available: true,
+                detail: "Built-in pure Rust (no extra packages)".into(),
+            }],
+        };
+        let raw = serde_json::to_value(&resp).unwrap();
+        let decoded: BackupListResponse = serde_json::from_value(raw).unwrap();
+        assert_eq!(decoded.engines, resp.engines);
+
+        // Backwards-compatible when `engines` is omitted by older daemons.
+        let legacy: BackupListResponse =
+            serde_json::from_value(serde_json::json!({ "total_bytes": 42 })).unwrap();
+        assert_eq!(legacy.total_bytes, 42);
+        assert!(legacy.engines.is_empty());
     }
 }

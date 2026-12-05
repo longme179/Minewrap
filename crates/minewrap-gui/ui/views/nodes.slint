@@ -6,7 +6,7 @@ import { Theme } from "../theme.slint";
 import { M3Button, ErrorText } from "../components/m3_buttons.slint";
 import { M3TextField } from "../components/m3_inputs.slint";
 import { TonalCard } from "../components/m3_cards.slint";
-import { StatusBadge } from "../components/m3_badges.slint";
+import { StatusBadge, TelemetryChip } from "../components/m3_badges.slint";
 
 export component NodesView inherits VerticalLayout {
     in property <[NodeRow]> nodes: [];
@@ -22,12 +22,35 @@ export component NodesView inherits VerticalLayout {
 
     spacing: Theme.space-12;
 
+    HorizontalLayout {
+        spacing: Theme.space-8;
+        Text {
+            text: "Nodes";
+            color: Theme.on-surface;
+            font-size: Theme.title-lg;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            TelemetryChip {
+                label: root.nodes.length + (root.nodes.length == 1 ? " node" : " nodes");
+                accent-color: Theme.on-surface-variant;
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
     ScrollView {
         vertical-stretch: 1;
         VerticalLayout {
+            alignment: start;
             spacing: Theme.space-6;
             padding-right: Theme.space-8;
             for node in root.nodes: TonalCard {
+                vertical-stretch: 0;
+                background: Theme.surface-container;
+                border-color: Theme.outline-variant;
                 min-height: 50px;
                 HorizontalLayout {
                     padding-left: Theme.space-12;
@@ -105,6 +128,7 @@ export component NodesView inherits VerticalLayout {
     }
 
     TonalCard {
+        vertical-stretch: 0;
         VerticalLayout {
             spacing: Theme.space-8;
             padding: Theme.space-16;
