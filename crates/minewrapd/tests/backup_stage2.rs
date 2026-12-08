@@ -1132,3 +1132,94 @@ async fn external_backup_setup_validation_and_clear() {
     server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn download_backup_rejects_invalid_format_and_missing_external_config() {
+    let root = unique_dir("dl-ext-val");
+    let data_dir = root.join("data");
+    let backup_dir = root.join("backups");
+    let work_dir = root.join("srv");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Seed a manifest for an external restic snapshot while backup.external is None.
+    let bid = "2026-01-01T00-00-00Z-deadbeef";
+    let rec = minewrap_core::backup::BackupRecord {
+        id: bid.to_string(),
+        instance_id: "srv1".to_string(),
+        created_at: chrono::Utc::now(),
+        trigger: BackupTrigger::Manual,
+        mode: BackupMode::World,
+        engine: BackupEngine::Restic,
+        tag: None,
+        pinned: false,
+        archive_filename: "restic-snap-1".to_string(),
+        size_bytes: 123,
+        source_bytes: 123,
+        file_count: 1,
+        sha256: "snap1234".to_string(),
+        verified: true,
+        world_names: vec!["world".to_string()],
+        mod_hashes: vec![],
+        remote_uploads: vec![],
+        duration_ms: 10,
+    };
+    let manifest = minewrap_core::backup::BackupManifest::new(rec);
+    let inst_bkp_dir = backup_dir.join("srv1");
+    std::fs::create_dir_all(&inst_bkp_dir).unwrap();
+    minewrap_core::backup::manifest::write_manifest(&inst_bkp_dir, &manifest).unwrap();
+
+    let cfg = make_daemon_cfg(&data_dir, &backup_dir, "srv1", &work_dir, "/bin/sh");
+    let bus = Arc::new(EventBus::new());
+    let mgr = Arc::new(InstanceManager::load(cfg, bus, None));
+    let token = "test-dl-ext-token";
+    let auth = TokenAuth::new(token.to_string());
+    let app = create_router(Arc::clone(&mgr), auth);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Invalid ?format=rar -> 422
+    let bad_fmt = http
+        .get(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/{bid}/download?format=rar"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_fmt_json: serde_json::Value = bad_fmt.json().await.unwrap();
+    assert!(
+        bad_fmt_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported export format")
+    );
+
+    // 2. External snapshot without backup.external configured -> 422
+    let no_ext = http
+        .get(format!(
+            "http://{addr}/api/v1/instances/srv1/backups/{bid}/download?format=zip"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_ext.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let no_ext_json: serde_json::Value = no_ext.json().await.unwrap();
+    assert!(
+        no_ext_json["detail"]
+            .as_str()
+            .unwrap()
+            .contains("backup.external")
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}

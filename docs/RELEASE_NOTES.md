@@ -1,5 +1,12 @@
 # Release notes
 
+## v1.12.5
+
+- **1-click `.tar.zst` export & download for `restic` and `kopia` snapshots (`minewrapd`, `minewrap-remote`, `minewrap-gui`).**
+  - `GET /api/v1/instances/{id}/backups/{bid}/download` now supports `restic` and `kopia` snapshots (`?format=tar.zst` default or `?format=zip`).
+  - For `restic`, `minewrapd` runs `restic dump` and streams through `zstd` directly over HTTP with zero temporary disk extraction (or streams `-a zip` directly). If `restic` fails mid-stream, the HTTP stream aborts so `minewrap-remote` discards the `.part` file instead of keeping a truncated archive.
+  - Enabled 1-click **Download** (saving `<instance>-<id>.tar.zst` to `~/Downloads`) and **Verify** (`restic check` / `kopia snapshot verify`) buttons for `restic` and `kopia` rows in the GUI Backups tab.
+
 ## v1.12.4
 
 - **Zero-terminal `restic` / `kopia` setup (`minewrap-core`, `minewrapd`, `minewrap-remote`, `minewrap-gui`).**

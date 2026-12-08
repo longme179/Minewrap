@@ -662,17 +662,33 @@ impl RemoteClient {
         backup_id: &str,
         dest: &std::path::Path,
     ) -> Result<u64, MinewrapError> {
+        self.download_backup_to_path_with_format(instance_id, backup_id, None, dest)
+            .await
+    }
+
+    /// `GET /api/v1/instances/{id}/backups/{backup_id}/download?format=...` — stream archive to `dest` via `.part` + atomic rename.
+    pub async fn download_backup_to_path_with_format(
+        &self,
+        instance_id: &str,
+        backup_id: &str,
+        format: Option<&str>,
+        dest: &std::path::Path,
+    ) -> Result<u64, MinewrapError> {
         let eid = encode_path_segment(instance_id);
         let ebid = encode_path_segment(backup_id);
-        let url = format!(
+        let mut url = format!(
             "{}/api/v1/instances/{eid}/backups/{ebid}/download",
             self.base
         );
+        if let Some(fmt) = format.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("?format=");
+            url.push_str(&encode_path_segment(fmt));
+        }
         let mut resp = self
             .http
             .get(&url)
             .header("Authorization", self.auth_header())
-            .timeout(std::time::Duration::from_secs(600))
+            .timeout(std::time::Duration::from_secs(1800))
             .send()
             .await
             .map_err(|e| MinewrapError::offline(e.to_string()))?;

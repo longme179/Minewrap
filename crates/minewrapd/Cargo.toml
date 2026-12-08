@@ -1,6 +1,6 @@
 [package]
 name = "minewrapd"
-version = "1.12.4"
+version = "1.12.5"
 edition = "2024"
 license = "AGPL-3.0-only"
 description = "Headless axum daemon for Minewrap v2 (REST + WebSocket)"
@@ -14,6 +14,7 @@ minewrap-core = { path = "../minewrap-core" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "net", "process", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
+zstd = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "alloc", "serde"] }

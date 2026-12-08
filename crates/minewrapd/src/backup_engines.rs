@@ -984,6 +984,341 @@ pub fn detect_engine_statuses(
     ]
 }
 
+/// Supported archive formats for streaming external snapshot exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    TarZst,
+    Zip,
+}
+
+impl ExportFormat {
+    /// Parse the optional `?format=` query parameter (`tar.zst`, `tar_zst`, or `zip`).
+    pub fn from_query(s: Option<&str>) -> Result<Self, String> {
+        match s.map(str::trim) {
+            None | Some("") | Some("tar.zst") | Some("tar_zst") => Ok(Self::TarZst),
+            Some("zip") => Ok(Self::Zip),
+            Some(other) => Err(format!(
+                "unsupported export format '{other}' (expected tar.zst or zip)"
+            )),
+        }
+    }
+
+    /// File extension for this export format.
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::TarZst => "tar.zst",
+            Self::Zip => "zip",
+        }
+    }
+}
+
+/// Build structured CLI arguments for `restic dump`.
+pub fn build_restic_dump_args(repo: &str, snapshot_id: &str, format: ExportFormat) -> Vec<String> {
+    match format {
+        ExportFormat::TarZst => vec![
+            "-r".to_string(),
+            repo.to_string(),
+            "dump".to_string(),
+            snapshot_id.to_string(),
+            "/".to_string(),
+        ],
+        ExportFormat::Zip => vec![
+            "-r".to_string(),
+            repo.to_string(),
+            "dump".to_string(),
+            "-a".to_string(),
+            "zip".to_string(),
+            snapshot_id.to_string(),
+            "/".to_string(),
+        ],
+    }
+}
+
+/// Validate snapshot id, resolve password, and verify the snapshot exists before
+/// sending HTTP `200 OK` headers for a streaming export.
+pub async fn preflight_external_export(
+    engine: BackupEngine,
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+    snapshot_id: &str,
+) -> Result<String, String> {
+    let password = resolve_external_password(data_dir, instance_id, ext)?;
+    let sid = snapshot_id.trim();
+    if sid.is_empty()
+        || sid.chars().any(|c| c.is_whitespace())
+        || sid.contains('/')
+        || sid.contains('\\')
+    {
+        return Err(format!("invalid external snapshot id: '{snapshot_id}'"));
+    }
+    match engine {
+        BackupEngine::Restic => {
+            let out = tokio::process::Command::new("restic")
+                .args(["-r", &ext.repo, "snapshots", sid, "--json"])
+                .env("RESTIC_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn restic snapshots: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "restic snapshot preflight failed ({}): {stderr}",
+                    out.status
+                ));
+            }
+            Ok(password)
+        }
+        BackupEngine::Kopia => {
+            let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
+            let mut args = vec![
+                "snapshot".to_string(),
+                "list".to_string(),
+                "--json".to_string(),
+            ];
+            if let Some(flag) = kopia_cfg
+                .as_deref()
+                .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+            {
+                args.push(flag);
+            }
+            let out = tokio::process::Command::new("kopia")
+                .args(&args)
+                .env("KOPIA_PASSWORD", &password)
+                .output()
+                .await
+                .map_err(|e| format!("spawn kopia snapshot list: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "kopia snapshot preflight failed ({}): {stderr}",
+                    out.status
+                ));
+            }
+            Ok(password)
+        }
+        other => Err(format!("{other:?} is not an external snapshot engine")),
+    }
+}
+
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Result<axum::body::Bytes, std::io::Error>>,
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.tx
+            .blocking_send(Ok(axum::body::Bytes::copy_from_slice(buf)))
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected")
+            })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream a `restic dump` directly over a bounded channel without writing a temp file.
+pub fn spawn_restic_export_stream(
+    repo: String,
+    password: String,
+    snapshot_id: String,
+    format: ExportFormat,
+    zstd_level: i32,
+) -> Result<
+    impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static,
+    String,
+> {
+    let args = build_restic_dump_args(&repo, &snapshot_id, format);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
+    tokio::task::spawn_blocking(move || {
+        let mut child = match std::process::Command::new("restic")
+            .args(&args)
+            .env("RESTIC_PASSWORD", &password)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(format!(
+                    "spawn restic dump: {e}"
+                ))));
+                return;
+            }
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = tx.blocking_send(Err(std::io::Error::other("restic stdout unavailable")));
+            return;
+        };
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut s = String::new();
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+                s
+            })
+        });
+
+        let stream_res: std::io::Result<()> = match format {
+            ExportFormat::TarZst => {
+                let writer = ChannelWriter { tx: tx.clone() };
+                match zstd::stream::write::Encoder::new(writer, zstd_level.clamp(1, 19)) {
+                    Ok(mut encoder) => match std::io::copy(&mut stdout, &mut encoder) {
+                        Ok(_) => encoder.finish().map(|_| ()),
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+            ExportFormat::Zip => {
+                let mut writer = ChannelWriter { tx: tx.clone() };
+                std::io::copy(&mut stdout, &mut writer).map(|_| ())
+            }
+        };
+
+        let status = child.wait();
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        if let Err(e) = stream_res {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = tx.blocking_send(Err(e));
+            }
+            return;
+        }
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                let msg = format!("restic dump failed ({s}): {}", stderr_text.trim());
+                let _ = tx.blocking_send(Err(std::io::Error::other(msg)));
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(format!(
+                    "wait restic dump: {e}"
+                ))));
+            }
+        }
+    });
+
+    Ok(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Export a Kopia snapshot via `kopia snapshot restore` to a temp archive,
+/// optionally zstd-compressing `.tar` -> `.tar.zst`, and stream it with cleanup on Drop.
+pub async fn export_kopia_to_temp_stream(
+    data_dir: &Path,
+    instance_id: &str,
+    ext: &ExternalEngineConfig,
+    password: String,
+    snapshot_id: String,
+    format: ExportFormat,
+    zstd_level: i32,
+) -> Result<
+    impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static,
+    String,
+> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "minewrap-kopia-export-{}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("create kopia export temp dir: {e}"))?;
+    let guard = TempDirGuard(tmp_dir.clone());
+
+    let raw_name = match format {
+        ExportFormat::TarZst => "export.tar",
+        ExportFormat::Zip => "export.zip",
+    };
+    let raw_path = tmp_dir.join(raw_name);
+    let kopia_cfg = kopia_effective_repo_arg(data_dir, instance_id, ext);
+    let mut args = vec![
+        "snapshot".to_string(),
+        "restore".to_string(),
+        snapshot_id,
+        raw_path.to_string_lossy().to_string(),
+    ];
+    if let Some(flag) = kopia_cfg
+        .as_deref()
+        .and_then(|r| kopia_config_flag(r, &ext.extra_args))
+    {
+        args.push(flag);
+    }
+
+    let out = tokio::process::Command::new("kopia")
+        .args(&args)
+        .env("KOPIA_PASSWORD", &password)
+        .output()
+        .await
+        .map_err(|e| format!("spawn kopia snapshot restore: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "kopia snapshot restore failed ({}): {stderr}",
+            out.status
+        ));
+    }
+
+    let final_path = match format {
+        ExportFormat::TarZst => {
+            let compressed_path = tmp_dir.join("export.tar.zst");
+            let src = raw_path.clone();
+            let dst = compressed_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut reader = std::fs::File::open(&src)
+                    .map_err(|e| format!("open kopia tar: {e}"))?;
+                let writer = std::fs::File::create(&dst)
+                    .map_err(|e| format!("create kopia tar.zst: {e}"))?;
+                let mut encoder =
+                    zstd::stream::write::Encoder::new(writer, zstd_level.clamp(1, 19))
+                        .map_err(|e| format!("init zstd encoder: {e}"))?;
+                std::io::copy(&mut reader, &mut encoder)
+                    .map_err(|e| format!("compress kopia tar: {e}"))?;
+                encoder
+                    .finish()
+                    .map_err(|e| format!("finish kopia tar.zst: {e}"))?;
+                let _ = std::fs::remove_file(&src);
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("kopia compress task failed: {e}"))??;
+            compressed_path
+        }
+        ExportFormat::Zip => raw_path,
+    };
+
+    let file = tokio::fs::File::open(&final_path)
+        .await
+        .map_err(|e| format!("open kopia export archive: {e}"))?;
+    let reader_stream = tokio_util::io::ReaderStream::new(file);
+    Ok(futures_util::stream::unfold(
+        (reader_stream, guard),
+        |(mut s, g)| async move { s.next().await.map(|item| (item, (s, g))) },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,5 +1387,39 @@ mod tests {
         assert_eq!(decoded, configured_statuses);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_format_from_query_and_restic_dump_args() {
+        assert_eq!(ExportFormat::from_query(None).unwrap(), ExportFormat::TarZst);
+        assert_eq!(
+            ExportFormat::from_query(Some("")).unwrap(),
+            ExportFormat::TarZst
+        );
+        assert_eq!(
+            ExportFormat::from_query(Some("tar.zst")).unwrap(),
+            ExportFormat::TarZst
+        );
+        assert_eq!(
+            ExportFormat::from_query(Some("tar_zst")).unwrap(),
+            ExportFormat::TarZst
+        );
+        assert_eq!(
+            ExportFormat::from_query(Some("zip")).unwrap(),
+            ExportFormat::Zip
+        );
+        assert!(ExportFormat::from_query(Some("rar")).is_err());
+
+        assert_eq!(ExportFormat::TarZst.extension(), "tar.zst");
+        assert_eq!(ExportFormat::Zip.extension(), "zip");
+
+        assert_eq!(
+            build_restic_dump_args("/repo", "abc123", ExportFormat::TarZst),
+            vec!["-r", "/repo", "dump", "abc123", "/"]
+        );
+        assert_eq!(
+            build_restic_dump_args("/repo", "abc123", ExportFormat::Zip),
+            vec!["-r", "/repo", "dump", "-a", "zip", "abc123", "/"]
+        );
     }
 }
