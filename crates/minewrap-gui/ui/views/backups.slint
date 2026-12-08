@@ -706,7 +706,7 @@ export component BackupsView inherits VerticalLayout {
                                         label: "Verify";
                                         variant: "outlined";
                                         compact: true;
-                                        enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
+                                        enabled: !root.busy;
                                         clicked => { root.verify-backup(b.id); }
                                     }
                                 }
@@ -716,7 +716,7 @@ export component BackupsView inherits VerticalLayout {
                                         label: "Download";
                                         variant: "outlined";
                                         compact: true;
-                                        enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
+                                        enabled: !root.busy;
                                         clicked => { root.download-backup(b.id); }
                                     }
                                 }
@@ -781,7 +781,7 @@ export component BackupsView inherits VerticalLayout {
                                             label: "Verify";
                                             variant: "outlined";
                                             compact: true;
-                                            enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
+                                            enabled: !root.busy;
                                             clicked => { root.verify-backup(b.id); }
                                         }
                                     }
@@ -791,7 +791,7 @@ export component BackupsView inherits VerticalLayout {
                                             label: "Download";
                                             variant: "outlined";
                                             compact: true;
-                                            enabled: !root.busy && b.engine != "restic" && b.engine != "kopia";
+                                            enabled: !root.busy;
                                             clicked => { root.download-backup(b.id); }
                                         }
                                     }

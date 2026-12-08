@@ -114,7 +114,7 @@ chmod +x "$DEST"
 echo "built: $DEST"
 
 cat > dist/BUILD_FROM_SOURCE.md <<MD
-# Build Minewrap v1.12.4 from source (Linux x86_64)
+# Build Minewrap v1.12.5 from source (Linux x86_64)
 
 The GUI is the pure-Rust Slint client (\`crates/minewrap-gui\`). The daemon
 (\`crates/minewrapd\`) runs headless. No web GUI toolkit is involved.

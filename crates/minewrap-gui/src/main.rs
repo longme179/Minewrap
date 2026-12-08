@@ -710,6 +710,19 @@ fn backup_phase_label(status: &str) -> &'static str {
     }
 }
 
+fn download_filename_for_record(
+    instance: &str,
+    id: &str,
+    engine: &str,
+    archive_filename: &str,
+) -> String {
+    if engine == "restic" || engine == "kopia" {
+        format!("{instance}-{id}.tar.zst")
+    } else {
+        archive_filename.to_string()
+    }
+}
+
 fn apply_backup_progress(ui: &App, progress: &BackupProgressDto) {
     let active = !matches!(progress.status.as_str(), "completed" | "failed");
     ui.set_backup_progress_active(active || progress.error.is_some());
@@ -2110,15 +2123,22 @@ fn main() -> Result<(), slint::PlatformError> {
             let st = state.borrow();
             let Some((node, instance)) = selection(&st) else { return };
             let id_str = backup_id.to_string();
-            let archive_filename = st
+            let (engine, record_archive_filename) = st
                 .backups
                 .iter()
                 .find(|r| r.id == id_str)
-                .map(|r| r.archive_filename.clone())
-                .unwrap_or_default();
+                .map(|r| (r.engine.as_str(), r.archive_filename.as_str()))
+                .unwrap_or(("", ""));
+            let archive_filename =
+                download_filename_for_record(&instance, &id_str, engine, record_archive_filename);
+            let status = if engine == "restic" || engine == "kopia" {
+                format!("Exporting {engine} snapshot {id_str} as .tar.zst…")
+            } else {
+                format!("Downloading {id_str}…")
+            };
             ui.set_backups_busy(true);
             ui.set_backups_error("".into());
-            ui.set_backups_status(format!("Downloading {id_str}…").into());
+            ui.set_backups_status(status.into());
             st.cmd_tx
                 .send(Cmd::DownloadBackup {
                     node,
@@ -3438,5 +3458,25 @@ mod tests {
         assert_eq!(backup_phase_label("archiving"), "Archiving");
         assert_eq!(backup_phase_label("restoring"), "Restoring");
         assert_eq!(backup_phase_label("unknown_phase"), "Working");
+    }
+
+    #[test]
+    fn download_filename_for_record_handles_all_engines() {
+        assert_eq!(
+            download_filename_for_record("survival", "bk-1", "tar_zst", "survival-bk-1.tar.zst"),
+            "survival-bk-1.tar.zst"
+        );
+        assert_eq!(
+            download_filename_for_record("survival", "bk-2", "tar_gz", "survival-bk-2.tar.gz"),
+            "survival-bk-2.tar.gz"
+        );
+        assert_eq!(
+            download_filename_for_record("survival", "snap-1", "restic", ""),
+            "survival-snap-1.tar.zst"
+        );
+        assert_eq!(
+            download_filename_for_record("survival", "snap-2", "kopia", "ignored.tar.gz"),
+            "survival-snap-2.tar.zst"
+        );
     }
 }

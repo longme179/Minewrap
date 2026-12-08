@@ -1494,6 +1494,11 @@ async fn setup_external_backup(
     .into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct DownloadBackupQuery {
+    format: Option<String>,
+}
+
 async fn download_backup(
     axum::extract::Extension((mgr, auth)): axum::extract::Extension<(
         Arc<InstanceManager>,
@@ -1501,6 +1506,7 @@ async fn download_backup(
     )>,
     headers: HeaderMap,
     axum::extract::Path((id, bid)): axum::extract::Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<DownloadBackupQuery>,
 ) -> impl axum::response::IntoResponse {
     if let Err(e) = check_auth(&auth, &headers) {
         return e.into_response();
@@ -1508,13 +1514,19 @@ async fn download_backup(
     if let Err(e) = validate_bid(&bid) {
         return e;
     }
-    if mgr.config_of(&id).is_none() {
+    let format = match crate::backup_engines::ExportFormat::from_query(query.format.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": e}))).into_response();
+        }
+    };
+    let Some(cfg) = mgr.config_of(&id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("unknown instance: {id}")})),
         )
             .into_response();
-    }
+    };
     let bm = mgr.backups();
     let manifest = match bm.get_manifest(&id, &bid) {
         Ok(m) => m,
@@ -1522,15 +1534,88 @@ async fn download_backup(
             return (StatusCode::NOT_FOUND, Json(json!({"detail": e}))).into_response();
         }
     };
+    let engine = manifest.record.engine;
     if matches!(
-        manifest.record.engine,
+        engine,
         minewrap_core::config::BackupEngine::Restic | minewrap_core::config::BackupEngine::Kopia
     ) {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"detail": format!("download is not supported for {:?} snapshots", manifest.record.engine)})),
+        let Some(ext) = cfg.backup.external.as_ref() else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": format!("backup.external must be configured to download {:?} snapshot", engine)})),
+            )
+                .into_response();
+        };
+        let password = match crate::backup_engines::preflight_external_export(
+            engine,
+            &mgr.data_dir(),
+            &id,
+            ext,
+            &manifest.record.sha256,
         )
-            .into_response();
+        .await
+        {
+            Ok(pw) => pw,
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": e})),
+                )
+                    .into_response();
+            }
+        };
+        let filename = format!("{id}-{bid}.{}", format.extension());
+        let zstd_level = bm.defaults().zstd_level;
+        let body = match engine {
+            minewrap_core::config::BackupEngine::Restic => {
+                match crate::backup_engines::spawn_restic_export_stream(
+                    ext.repo.clone(),
+                    password,
+                    manifest.record.sha256.clone(),
+                    format,
+                    zstd_level,
+                ) {
+                    Ok(stream) => axum::body::Body::from_stream(stream),
+                    Err(e) => {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"detail": e})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            minewrap_core::config::BackupEngine::Kopia => {
+                match crate::backup_engines::export_kopia_to_temp_stream(
+                    &mgr.data_dir(),
+                    &id,
+                    ext,
+                    password,
+                    manifest.record.sha256.clone(),
+                    format,
+                    zstd_level,
+                )
+                .await
+                {
+                    Ok(stream) => axum::body::Body::from_stream(stream),
+                    Err(e) => {
+                        return (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"detail": e})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            _ => unreachable!(),
+        };
+        let disp = format!("attachment; filename=\"{filename}\"");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+            .header(axum::http::header::CONTENT_DISPOSITION, disp)
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
     let archive_path = match minewrap_core::backup::manifest::resolve_archive_path(
         &bm.instance_backup_dir(&id),
